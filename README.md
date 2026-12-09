@@ -156,8 +156,10 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   backend resolves shadowed variables and closures in minified bundles; the regex
   analyzer remains available via `XOXSS_AST_BACKEND=regex`.
 - OpenAPI/Swagger discovery, including path parameters and JSON/form request bodies.
-- Passive subdomain enumeration (crt.sh, certspotter, HackerTarget, OTX, urlscan) and
-  historic URL mining (Wayback, Common Crawl, urlscan, OTX).
+- Passive subdomain enumeration (crt.sh, certspotter, HackerTarget, OTX, urlscan,
+  RapidDNS) with DNS resolution and wildcard detection, and historic URL mining
+  (Wayback, Common Crawl, urlscan, OTX); the passive collectors surface per-source
+  HTTP failures instead of silently returning zero hosts/URLs.
 - Parameter audit combining collector-style Wayback harvesting with bounded batches
   of unique reflection markers, dynamic controls and response-delta bisection across
   GET query strings, URL-encoded form bodies and JSON POST bodies.

@@ -457,6 +457,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             getattr(args, "subdomains", False)
             or int(getattr(args, "subdomain_brute", 0) or 0) > 0
             or getattr(args, "external_tools", False)
+            or getattr(args, "passive_urls", False)
         ):
             base_domain = root_domain(self.scope.host) if root_domain else self.scope.host
             if base_domain:
@@ -1757,7 +1758,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
     def _render_status(self, rps: int, spin: int) -> str:
         s = self.stats
         dim = bcolors.DIM
-        label = bcolors.GREY
+        label = f"{bcolors.BOLD}{bcolors.GREY}"
         bold = bcolors.BOLD
         if _ui is not None and _ui.enabled():
             spinner = _ui.paint(_ui.SPINNER[spin % len(_ui.SPINNER)], _ui.BRAND_BRIGHT)
@@ -2008,7 +2009,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 f"Subdomain enumeration complete: {len(self.subdomains)} subdomain(s) discovered"
             )
             for error in report.errors[:5]:
-                self.console.debug(f"Subdomain source error: {error}")
+                self.console.warn(f"Subdomain source failed: {error}", important=False)
+            if not self.subdomains and report.errors:
+                self.console.warn(
+                    f"Subdomain enumeration incomplete: all {len(report.errors)} source(s) failed",
+                    important=False,
+                )
             return [urlunsplit((scheme, sub, "/", "", "")) for sub in self.subdomains]
         except asyncio.CancelledError:
             raise
@@ -2039,7 +2045,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 f"{len(report.parameters)} parameter(s) discovered"
             )
             for error in report.errors[:5]:
-                self.console.debug(f"Passive URL source error: {error}")
+                self.console.warn(f"Passive URL source failed: {error}", important=False)
+            if not self.passive_urls and report.errors:
+                self.console.warn(
+                    f"Passive URL collection incomplete: all {len(report.errors)} source(s) failed",
+                    important=False,
+                )
             return list(self.passive_urls)
         except asyncio.CancelledError:
             raise
@@ -2094,9 +2105,20 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             ]
             for fuzz_result in fuzz_results:
                 self._record_endpoint(fuzz_result.url, "fuzz")
-            self.console.ok(
-                f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered"
-            )
+            if (
+                not fuzz_results
+                and int(getattr(fuzzer, "baseline_status", 0) or 0) in (401, 403, 429)
+            ):
+                self.console.warn(
+                    f"Path fuzzing indistinguishable: calibration and probe paths all "
+                    f"returned HTTP {fuzzer.baseline_status} (target appears WAF-blocked); "
+                    f"0 paths is not evidence that nothing exists",
+                    important=False,
+                )
+            else:
+                self.console.ok(
+                    f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered"
+                )
             return [fuzz_result.url for fuzz_result in fuzz_results]
         except asyncio.CancelledError:
             raise
@@ -6773,8 +6795,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             return False
 
         label_width = max(len(label) for label, _ in rows)
-        width = min(88, max(64, self.console._width() - 4))
-        max_val_len = width - label_width - 12
+        width = min(88, max(56, self.console._width() - 2))
+        # panel() clamps to the terminal width (and floors at 34); value
+        # truncation must use that effective outer width or long values
+        # overflow the right border and wrap the box.
+        outer = max(34, min(width, _ui.safe_width() - 2))
+        max_val_len = outer - label_width - 10
 
         formatted_lines: List[str] = []
         for label, raw_val in rows:
@@ -6797,16 +6823,15 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 else:
                     styled_val = raw_val
             elif label == "VECTORS":
-                if "+" in raw_val:
-                    base, extra = raw_val.rsplit("+", 1)
-                    styled_val = _ui.paint(base.rstrip(), _ui.WHITE) + " " + _ui.paint(f"(+{extra.strip()} more)", _ui.CYAN, _ui.BOLD)
+                if "(+" in raw_val:
+                    base, extra = raw_val.rsplit("(+", 1)
+                    count = extra.strip().split()[0].rstrip(")") if extra.strip() else ""
+                    styled_val = _ui.paint(base.rstrip(), _ui.WHITE) + " " + _ui.paint(f"(+{count} more)", _ui.CYAN, _ui.BOLD)
                 else:
                     styled_val = _ui.paint(raw_val, _ui.WHITE)
             elif label == "EVIDENCE":
-                if "inert" in raw_val:
-                    styled_val = _ui.paint("●", _ui.YELLOW) + " " + _ui.paint(raw_val, _ui.WHITE)
-                else:
-                    styled_val = _ui.paint("●", _ui.GREEN) + " " + _ui.paint("strict execution validation (marker dialog confirmed)", _ui.WHITE)
+                dot_color = _ui.YELLOW if "HTTP-only" in raw_val else _ui.GREEN
+                styled_val = _ui.paint("\u25cf", dot_color) + " " + _ui.paint(raw_val, _ui.WHITE)
             elif label == "ARTIFACTS":
                 if "->" in raw_val:
                     fmt, dest = raw_val.split("->", 1)
@@ -6826,7 +6851,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             formatted_lines.append(f" {lbl}  {sep}  {styled_val}")
 
         self.console.raw("")
-        card = _ui.panel("Operation Briefing", formatted_lines, width=width, accent="\033[38;5;239m", style="badge")
+        card = _ui.panel("Operation Briefing", formatted_lines, width=width, accent=_ui.BRAND, style="badge")
         self.console.raw(card)
         self.console.raw("")
         return True

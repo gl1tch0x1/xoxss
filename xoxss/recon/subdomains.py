@@ -21,7 +21,7 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from xoxss.core.protocols import ConsoleLike, HttpLike
 
@@ -257,21 +257,41 @@ class SubdomainFinder:
         self.resolvers = list(resolvers or [])
         self.sources = [
             source.strip().lower()
-            for source in (sources or ("crtsh", "certspotter", "hackertarget", "otx", "urlscan"))
+            for source in (sources or ("crtsh", "certspotter", "hackertarget", "otx", "urlscan", "rapiddns"))
             if source.strip()
         ]
 
     # -- passive sources ----------------------------------------------------------
     async def _fetch(self, url: str, *, headers: Optional[Dict[str, str]] = None) -> str:
-        try:
-            response = await asyncio.wait_for(
-                self.http.get(url, headers=headers, allow_redirects=True), timeout=self.timeout
-            )
-        except Exception as exc:
-            raise RuntimeError(str(exc)) from exc
-        if getattr(response, "error", None):
-            raise RuntimeError(str(response.error))
-        return getattr(response, "text", "") or ""
+        """GET with HTTP-status surfacing and one transient retry.
+
+        The HTTP engine only sets ``response.error`` for transport/budget
+        failures, so a 401/403/429/502 from a CT-log API would otherwise be
+        parsed as an (empty) successful payload and the source would silently
+        contribute zero hosts.  Surface the status, and retry once on
+        timeouts and transient 429/5xx responses (crt.sh is fond of 502s).
+        """
+        host = urlsplit(url).hostname or url
+        for attempt in range(2):
+            try:
+                response = await asyncio.wait_for(
+                    self.http.get(url, headers=headers, allow_redirects=True), timeout=self.timeout
+                )
+            except asyncio.TimeoutError:
+                if attempt == 0:
+                    continue
+                raise RuntimeError(f"timeout fetching {host}") from None
+            except Exception as exc:
+                raise RuntimeError(str(exc)) from exc
+            if getattr(response, "error", None):
+                raise RuntimeError(str(response.error))
+            status = int(getattr(response, "status", 0) or 0)
+            if status >= 400:
+                if status in (429, 500, 502, 503, 504) and attempt == 0:
+                    continue
+                raise RuntimeError(f"HTTP {status} from {host}")
+            return getattr(response, "text", "") or ""
+        raise RuntimeError(f"fetch failed for {host}")
 
     async def _source_crtsh(self, domain: str) -> List[str]:
         text = await self._fetch(f"https://crt.sh/?q=%25.{quote(domain)}&output=json")

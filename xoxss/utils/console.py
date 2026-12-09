@@ -191,13 +191,25 @@ class Console:
         with self._lock:
             self._status_text = text
 
+    def _fit_status(self, text: str) -> str:
+        """Fit the live status line to the terminal width.
+
+        An over-wide status wraps to a second row and every redraw then
+        smears the display (the bottom line in the reported screenshot).
+        """
+        width = max(20, self._width() - 1)
+        if _ui is not None:
+            return _ui.fit(text, width)
+        plain = strip_ansi(text)
+        return text if len(plain) <= width else plain[: width - 1] + "\u2026"
+
     def _status_loop(self) -> None:
         last_drawn = ""
         while not self._status_stop.wait(0.5):
             with self._lock:
                 try:
                     if self._status_text and self._status_text != last_drawn:
-                        sys.stdout.write("\r\033[K" + self._status_text)
+                        sys.stdout.write("\r\033[K" + self._fit_status(self._status_text))
                         sys.stdout.flush()
                         last_drawn = self._status_text
                 except Exception:
@@ -226,12 +238,14 @@ class Console:
     @staticmethod
     def _prefix(level: str) -> str:
         labels = {"info": "[*]", "ok": "[+]", "warn": "[!]", "error": "[-]", "debug": "[>]", "raw": ""}
+        # Bold symbols: the previous plain/dim rendering washed out on dark
+        # and transparent terminal themes.
         colors = {
-            "info": bcolors.OKBLUE,
-            "ok": bcolors.OKGREEN,
-            "warn": bcolors.WARNING,
-            "error": bcolors.FAIL,
-            "debug": bcolors.GREY,
+            "info": f"{bcolors.OKBLUE}{bcolors.BOLD}",
+            "ok": f"{bcolors.OKGREEN}{bcolors.BOLD}",
+            "warn": f"{bcolors.WARNING}{bcolors.BOLD}",
+            "error": f"{bcolors.FAIL}{bcolors.BOLD}",
+            "debug": f"{bcolors.GREY}{bcolors.BOLD}",
             "raw": "",
         }
         label = labels.get(level, "")
@@ -240,8 +254,6 @@ class Console:
         colour = colors.get(level, "")
         if not colour:
             return f"{label} "
-        if level == "error":
-            return f"{bcolors.FAIL}{bcolors.BOLD}{label}{bcolors.ENDC} "
         return (
             f"{bcolors.GREY}[{bcolors.ENDC}{colour}{label[1]}{bcolors.ENDC}"
             f"{bcolors.GREY}]{bcolors.ENDC} "
@@ -281,9 +293,15 @@ class Console:
         else:
             body = self._wrap(sanitize_text(message), width - 4)
             body_lines = body.split("\n")
-        text = prefix + body_lines[0]
-        for line in body_lines[1:]:
-            text += "\n    " + line
+        if level == "raw":
+            # Preformatted blocks (panels, banner art, JSON dumps, tracebacks)
+            # carry their own alignment; a continuation indent would shift
+            # every line after the first by four columns and break the box.
+            text = "\n".join(body_lines)
+        else:
+            text = prefix + body_lines[0]
+            for line in body_lines[1:]:
+                text += "\n    " + line
 
         with self._lock:
             self.counts[level] += 1
@@ -299,7 +317,7 @@ class Console:
                 pass
             if self._status_text and self._status_enabled:
                 try:
-                    sys.stdout.write("\r\033[K" + self._status_text)
+                    sys.stdout.write("\r\033[K" + self._fit_status(self._status_text))
                     sys.stdout.flush()
                 except Exception:
                     pass
@@ -430,7 +448,7 @@ def briefing_rows(args: Any, target: str) -> List[Tuple[str, str]]:
     if getattr(args, "threads", None):
         pacing.append(f"{args.threads} workers")
     if getattr(args, "concurrency", None):
-        pacing.append(f"{args.concurrency} req")
+        pacing.append(f"{args.concurrency} concurrent")
     if pacing:
         mode += " / " + " / ".join(str(item) for item in pacing)
 

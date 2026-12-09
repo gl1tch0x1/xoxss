@@ -28,6 +28,7 @@ __all__ = [
     "disable",
     "enable_for",
     "enabled",
+    "fit",
     "glyphs",
     "paint",
     "paint_ramp",
@@ -85,6 +86,11 @@ GREY_DARK = "\033[38;5;238m"
 WHITE = "\033[38;5;252m"
 PINK = "\033[38;5;218m"
 
+# Solid dark fill painted behind panel bodies.  On transparent/wallpaper
+# terminals the default background shows through and mid-grey text becomes
+# unreadable; a filled panel keeps the briefing legible on any backdrop.
+PANEL_BG = "\033[48;5;235m"
+
 # white -> brand-red ramp used for the banner gradient (top to bottom)
 BANNER_RAMP = (231, 218, 203, 196, 160, 124, 88)
 
@@ -94,6 +100,45 @@ def paint(text: str, *codes: str) -> str:
     if not _ENABLE or not codes:
         return text
     return "".join(codes) + text + RESET
+
+
+def _fill(count: int) -> str:
+    """Background-filled spaces (plain spaces when colours are disabled)."""
+    if count <= 0:
+        return ""
+    if not _ENABLE:
+        return " " * count
+    return f"{PANEL_BG}{' ' * count}{RESET}"
+
+
+def fit(text: str, width: int) -> str:
+    """Truncate to a visible width, preserving ANSI codes and resetting.
+
+    Used for the live status line: an over-wide status wraps onto the next
+    row and every redraw smears the terminal.  The result never exceeds
+    ``width`` visible columns and always ends in a reset when truncated.
+    """
+    if width <= 0:
+        return ""
+    if len(strip_ansi(text)) <= width:
+        return text
+    out: List[str] = []
+    visible = 0
+    index = 0
+    limit = max(0, width - 1)
+    while index < len(text) and visible < limit:
+        char = text[index]
+        if char == "\033":
+            end = index + 1
+            while end < len(text) and text[end] not in "mK":
+                end += 1
+            out.append(text[index : end + 1])
+            index = end + 1
+            continue
+        out.append(char)
+        visible += 1
+        index += 1
+    return "".join(out) + "\u2026" + RESET
 
 
 def safe_width() -> int:
@@ -138,19 +183,24 @@ SPINNER = ["\u280b", "\u2819", "\u2839", "\u2838", "\u283c", "\u2834",
            "\u2826", "\u2827", "\u2807", "\u280f"]
 
 
-def rule(title: str = "", *, width: int = 0, color: str = GREY_DARK,
-         title_color: str = BOLD, thick: bool = False) -> str:
-    """`── TITLE ─────────────` section header; empty title = full rule."""
+def rule(title: str = "", *, width: int = 0, color: str = BRAND_DEEP,
+         title_color: str = WHITE, thick: bool = False) -> str:
+    """`── TITLE ─────────────` section header; empty title = full rule.
+
+    The title is bold white on a brand-red rule: the previous dim/grey
+    rendering was unreadable on dark or transparent terminal themes.
+    """
     g = glyphs()
     line_char = g["dline"] if thick else g["line"]
     width = width or safe_width() - 1
     if not title:
-        return paint(line_char * max(4, width), color, DIM)
+        return paint(line_char * max(4, width), color)
     label = f" {title.upper()} "
     padding = max(3, width - len(label) - 2)
     return (
-        paint(f"{line_char * 2}{label}", color, DIM)
-        + paint(line_char * padding, color, DIM)
+        paint(line_char * 2, color)
+        + paint(label, title_color, BOLD)
+        + paint(line_char * padding, color)
     )
 
 
@@ -187,7 +237,7 @@ def panel(title: str, lines: Sequence[str], *, width: int = 0,
         outer = min(width, term_w - 2)
     else:
         outer = min(max_line_len + 6 + pad * 2, term_w - 2)
-    outer = max(outer, 44)
+    outer = max(outer, 34)
     inner = outer - 2
 
     tl, tr = "\u256d", "\u256e"  # ╭ ╮
@@ -202,7 +252,7 @@ def panel(title: str, lines: Sequence[str], *, width: int = 0,
     can_use_badge = style == "badge" and title and (len(badge_raw) + 6 <= inner)
 
     if can_use_badge:
-        badge = f" [ {paint(title.upper(), WHITE, BOLD)} ] "
+        badge = f" [ {paint(title.upper(), BRAND_BRIGHT, BOLD)} ] "
         dashes_left = 3
         dashes_right = max(1, inner - dashes_left - len(badge_raw))
         top_str = (
@@ -211,23 +261,23 @@ def panel(title: str, lines: Sequence[str], *, width: int = 0,
             + paint((h * dashes_right) + tr, accent)
         )
         out.append(top_str)
-        out.append(f"{side}{' ' * inner}{side}")
+        out.append(f"{side}{_fill(inner)}{side}")
     else:
         out.append(paint(tl + (h * inner) + tr, accent))
         if title:
             avail = inner - 2 - pad * 2
             gap = max(0, avail - len(title_raw))
-            out.append(f"{side} {' ' * pad}{paint(title, BOLD)}{' ' * (gap + pad)} {side}")
+            out.append(f"{side}{_fill(1 + pad)}{paint(title, WHITE, BOLD)}{_fill(gap + pad + 1)}{side}")
             out.append(paint(sep_l + (h * inner) + sep_r, accent))
 
     for line in lines:
         raw_len = len(strip_ansi(line))
         avail = inner - 2 - pad * 2
         gap = max(0, avail - raw_len)
-        out.append(f"{side} {' ' * pad}{line}{' ' * (gap + pad)} {side}")
+        out.append(f"{side}{_fill(1 + pad)}{line}{_fill(gap + pad + 1)}{side}")
 
     if can_use_badge:
-        out.append(f"{side}{' ' * inner}{side}")
+        out.append(f"{side}{_fill(inner)}{side}")
 
     out.append(paint(bl + (h * inner) + br, accent))
     return "\n".join(out)

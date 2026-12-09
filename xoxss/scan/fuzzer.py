@@ -466,6 +466,10 @@ class DirFuzzer:
         self.concurrency = max(1, concurrency)
         self.timeout = max(3.0, timeout)
         self._baselines: Dict[str, Tuple[int, int, str]] = {}
+        # Status of the most recent random-path calibration request.  When it
+        # is 401/403/429 every probe returns the same block page, so a zero
+        # result means "indistinguishable", not "nothing exists".
+        self.baseline_status: int = 0
 
     async def _baseline(self, origin: str) -> Tuple[int, int, str]:
         if origin not in self._baselines:
@@ -475,6 +479,7 @@ class DirFuzzer:
                     self.http.get(f"{origin}/{token}", allow_redirects=False, cache=False),
                     timeout=self.timeout,
                 )
+                self.baseline_status = int(getattr(response, "status", 0) or 0)
                 self._baselines[origin] = _soft_404_signature(
                     getattr(response, "status", 0), getattr(response, "text", "")
                 )

@@ -200,13 +200,36 @@ class PassiveURLCollector:
         ]
 
     async def _fetch(self, url: str) -> str:
-        try:
-            response = await asyncio.wait_for(self.http.get(url, allow_redirects=True), timeout=self.timeout)
-        except Exception as exc:
-            raise RuntimeError(str(exc)) from exc
-        if getattr(response, "error", None):
-            raise RuntimeError(str(response.error))
-        return getattr(response, "text", "") or ""
+        """GET with HTTP-status surfacing and one transient retry.
+
+        The HTTP engine only sets ``response.error`` for transport/budget
+        failures, so a 401/403/429/502 from a passive API would otherwise be
+        parsed as an (empty) successful payload and the source would silently
+        contribute zero URLs.  Surface the status, and retry once on
+        timeouts and transient 429/5xx responses (crt.sh and Wayback are
+        both fond of shedding load with 502/503).
+        """
+        host = urlsplit(url).hostname or url
+        for attempt in range(2):
+            try:
+                response = await asyncio.wait_for(
+                    self.http.get(url, allow_redirects=True), timeout=self.timeout
+                )
+            except asyncio.TimeoutError:
+                if attempt == 0:
+                    continue
+                raise RuntimeError(f"timeout fetching {host}") from None
+            except Exception as exc:
+                raise RuntimeError(str(exc)) from exc
+            if getattr(response, "error", None):
+                raise RuntimeError(str(response.error))
+            status = int(getattr(response, "status", 0) or 0)
+            if status >= 400:
+                if status in (429, 500, 502, 503, 504) and attempt == 0:
+                    continue
+                raise RuntimeError(f"HTTP {status} from {host}")
+            return getattr(response, "text", "") or ""
+        raise RuntimeError(f"fetch failed for {host}")
 
     async def _wayback(self, domain: str) -> List[str]:
         # Domain is user-supplied (target list): encode it or a stray space or
