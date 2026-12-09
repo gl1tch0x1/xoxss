@@ -26,7 +26,7 @@ from xoxss.detection.payload import (
     catalog_counts,
     catalog_total,
 )
-from xoxss.scan.safety import sanitize_payload
+from xoxss.scan.safety import sanitize_corpus, sanitize_payload
 from xoxss.utils.console import Console, js_marker, truncate
 
 _DIALOG_NAME_RE = re.compile(r"\b(?P<fn>alert|confirm|prompt)\b", re.IGNORECASE)
@@ -449,7 +449,7 @@ class PayloadEngine:
     ) -> None:
         self.console = console
         self.payloads: Dict[str, List[str]] = {
-            key: [sanitize_payload(payload) for payload in value]
+            key: sanitize_corpus(value)
             for key, value in DEFAULT_PAYLOADS.items()
         }
         self.remote_payloads: List[str] = []
@@ -470,9 +470,7 @@ class PayloadEngine:
             for context in self.payloads:
                 pool = catalog_by_context(context, auto_only=True, fallback=False)
                 if pool:
-                    self.catalog[context] = [
-                        sanitize_payload(payload) for payload in pool
-                    ]
+                    self.catalog[context] = sanitize_corpus(pool)
             if self.catalog:
                 self.console.debug(
                     f"Bundled payload catalog: {catalog_total()} vector(s) in "
@@ -671,6 +669,8 @@ class PayloadEngine:
 
     def _register(self, context: str, payload: str) -> bool:
         payload = sanitize_payload(payload)
+        if not payload:
+            return False
         slot = (context, payload)
         if slot in self._seen_slots:
             return False

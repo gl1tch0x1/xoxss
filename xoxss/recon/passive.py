@@ -249,7 +249,7 @@ class PassiveURLCollector:
             collections = json.loads(collinfo)
             if isinstance(collections, list) and collections:
                 index_url = str(collections[0].get("cdx-api") or "")
-        except Exception:
+        except (ValueError, AttributeError, TypeError, IndexError):
             pass
         if not index_url:
             raise RuntimeError("could not resolve the latest Common Crawl index")

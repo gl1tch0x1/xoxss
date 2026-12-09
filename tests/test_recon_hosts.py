@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from xoxss.core.config import ScanConfig
 from xoxss.recon.passive import PassiveURLCollector
@@ -171,3 +171,66 @@ def test_without_recon_scope_stays_exact_host(tmp_path: Path) -> None:
     assert scanner.scope.allow_subdomains is False
     assert scanner.scope.in_scope("https://www.example.test/search?q=x") is False
     assert scanner.scope.in_scope("https://example.test/search?q=x") is True
+
+
+# --------------------------------------------------------------------------- #
+# Scanner-level surfacing: recon source failures must be visible, not debug
+# --------------------------------------------------------------------------- #
+
+
+class _FakeSubdomainReport:
+    resolved: ClassVar[List[str]] = []
+    hosts: ClassVar[List[str]] = []
+    errors: ClassVar[List[str]] = ["crtsh: HTTP 502 from crt.sh", "otx: HTTP 403 from otx.alienvault.com"]
+
+
+class _FakeSubdomainFinder:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def enumerate(self, _domain: str, brute_limit: int = 0) -> _FakeSubdomainReport:
+        return _FakeSubdomainReport()
+
+
+class _FakePassiveReport:
+    urls: ClassVar[List[str]] = []
+    parameters: ClassVar[List[str]] = []
+    errors: ClassVar[List[str]] = ["wayback: HTTP 403 from web.archive.org"]
+
+
+class _FakePassiveCollector:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def collect(self, _domain: str, scope_filter: Any = None) -> _FakePassiveReport:
+        return _FakePassiveReport()
+
+
+def test_scanner_warns_when_every_subdomain_source_fails(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from xoxss.scan import recon_ops
+
+    monkeypatch.setattr(recon_ops, "SubdomainFinder", _FakeSubdomainFinder)
+    scanner = _scanner(tmp_path, subdomains=True)
+    scanner.console = Console(quiet=False, log_file=None)
+    result = run(scanner._recon_subdomains("example.test", "https"))
+    assert result == []
+    out = capsys.readouterr().out
+    assert "Subdomain source failed: crtsh: HTTP 502" in out
+    assert "Subdomain enumeration incomplete: all 2 source(s) failed" in out
+
+
+def test_scanner_warns_when_every_passive_source_fails(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from xoxss.scan import recon_ops
+
+    monkeypatch.setattr(recon_ops, "PassiveURLCollector", _FakePassiveCollector)
+    scanner = _scanner(tmp_path, passive_urls=True)
+    scanner.console = Console(quiet=False, log_file=None)
+    result = run(scanner._recon_passive("example.test"))
+    assert result == []
+    out = capsys.readouterr().out
+    assert "Passive URL source failed: wayback: HTTP 403" in out
+    assert "Passive URL collection incomplete: all 1 source(s) failed" in out

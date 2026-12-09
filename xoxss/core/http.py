@@ -123,6 +123,23 @@ class RateLimiter:
 # --------------------------------------------------------------------------------------
 
 
+@dataclass
+class _WireCharge:
+    """Per-logical-request budget context for per-exchange charging.
+
+    ``request()`` charges the first wire exchange (preserving the
+    deny-before-any-traffic behaviour).  Every further exchange — redirect
+    hops and retry attempts inside ``_follow_redirects`` /
+    ``_curl_follow_redirects`` — is charged through this context so
+    ``--max-requests`` counts actual HTTP exchanges, not logical calls.
+    """
+
+    point_key: str = ""
+    test_id: str = ""
+    confirmation: bool = False
+    first_pending: bool = True
+
+
 class HttpEngine:
     """aiohttp wrapper with retries, backoff, rate limiting and a small TTL cache."""
 
@@ -173,7 +190,8 @@ class HttpEngine:
                         "HTTP/2 or impersonation requested but curl_cffi is not "
                         "installed; falling back to the aiohttp HTTP/1.1 transport"
                     )
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
+                    # Logging must never fail engine construction.
                     pass
         if not self.impersonate:
             # Impersonation profiles already provide a coherent browser header
@@ -256,7 +274,7 @@ class HttpEngine:
         if sys.platform != "win32":
             try:
                 resolver = aiohttp.AsyncResolver()
-            except Exception:
+            except (ImportError, RuntimeError, OSError, AttributeError):
                 pass
         connector = aiohttp.TCPConnector(
             resolver=resolver,
@@ -488,6 +506,7 @@ class HttpEngine:
             if cached is not None:
                 return cached
 
+        wire_charge: Optional[_WireCharge] = None
         if self.budget is not None:
             host = (urlsplit(url).hostname or "").lower()
             try:
@@ -498,10 +517,14 @@ class HttpEngine:
                     confirmation=confirmation,
                 )
             except Exception:
+                # Fail closed: a broken budget backend must not uncap traffic.
                 allowed = False
             if not allowed:
                 self.stats.errors += 1
                 return HttpResponse(url=url, error="request budget exhausted")
+            wire_charge = _WireCharge(
+                point_key=point_key, test_id=test_id, confirmation=confirmation
+            )
 
         if self.transport == "curl":
             result = await self._request_curl(
@@ -513,6 +536,7 @@ class HttpEngine:
                 allow_redirects=allow_redirects,
                 cache=cache,
                 cache_key=cache_key,
+                wire_charge=wire_charge,
             )
         else:
             result = await self._request_aiohttp(
@@ -523,9 +547,29 @@ class HttpEngine:
                 json_body=json_body,
                 allow_redirects=allow_redirects,
                 cache_key=cache_key,
+                wire_charge=wire_charge,
             )
         await self._charge_bytes(result)
         return result
+
+    async def _charge_wire(self, url: str, charge: Optional[_WireCharge]) -> bool:
+        """Charge one actual HTTP exchange; the first is pre-charged by request()."""
+        if self.budget is None or charge is None:
+            return True
+        if charge.first_pending:
+            charge.first_pending = False
+            return True
+        host = (urlsplit(url).hostname or "").lower()
+        try:
+            return await self.budget.try_charge_request(
+                host=host,
+                point_key=charge.point_key,
+                test_id=charge.test_id,
+                confirmation=charge.confirmation,
+            )
+        except Exception:
+            # Fail closed (see request()): never silently uncap traffic.
+            return False
 
     def _cache_hit(self, cache_key: str) -> Optional[HttpResponse]:
         entry = self._cache.get(cache_key)
@@ -544,8 +588,8 @@ class HttpEngine:
             if not size and response.text:
                 size = len(response.text.encode("utf-8", "replace"))
             await self.budget.try_charge_bytes(size)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.console.debug(f"byte budget charge failed: {exc}")
 
     async def _request_aiohttp(
         self,
@@ -557,6 +601,7 @@ class HttpEngine:
         json_body: Optional[Dict[str, Any]],
         allow_redirects: bool,
         cache_key: str,
+        wire_charge: Optional[_WireCharge] = None,
     ) -> HttpResponse:
         delay = 0.0
         last_error = "request failed after retries"
@@ -565,7 +610,7 @@ class HttpEngine:
                 await asyncio.sleep(delay)
             try:
                 result, retry_delay = await self._aiohttp_attempt(
-                    method, url, headers, data, json_body, allow_redirects, attempt
+                    method, url, headers, data, json_body, allow_redirects, attempt, wire_charge
                 )
                 if retry_delay is not None:
                     delay = retry_delay
@@ -635,6 +680,7 @@ class HttpEngine:
         json_body: Optional[Dict[str, Any]],
         allow_redirects: bool,
         attempt: int,
+        wire_charge: Optional[_WireCharge] = None,
     ) -> Tuple[HttpResponse, Optional[float]]:
         """Run one attempt; the second value is a retry delay, or ``None``."""
         host = (urlsplit(url).hostname or "").lower()
@@ -645,7 +691,7 @@ class HttpEngine:
         async with host_semaphore, self.semaphore:
             assert self.session is not None
             exchange = await self._follow_redirects(
-                url, method, headers, data, json_body, allow_redirects
+                url, method, headers, data, json_body, allow_redirects, wire_charge
             )
             if isinstance(exchange, HttpResponse):
                 return exchange, None
@@ -681,6 +727,7 @@ class HttpEngine:
         data: Optional[Any],
         json_body: Optional[Dict[str, Any]],
         allow_redirects: bool,
+        wire_charge: Optional[_WireCharge] = None,
     ) -> Any:
         """Follow same-scope redirects; returns a tuple or a terminal HttpResponse."""
         assert self.session is not None
@@ -691,6 +738,9 @@ class HttpEngine:
         sent_headers: Dict[str, str] = {}
         sent_body = ""
         for redirect_count in range(11):
+            if not await self._charge_wire(current_url, wire_charge):
+                self.stats.errors += 1
+                return HttpResponse(url=current_url, error="request budget exhausted")
             await self._apply_rate_limit(urlsplit(current_url).hostname or "")
             sent_headers, sent_body = self._sent_request(
                 current_url, headers, current_data, current_json
@@ -899,6 +949,7 @@ class HttpEngine:
         allow_redirects: bool = True,
         cache: bool = False,
         cache_key: str = "",
+        wire_charge: Optional[_WireCharge] = None,
     ) -> HttpResponse:
         """curl_cffi transport with the same retry/cache/redirect semantics.
 
@@ -912,7 +963,7 @@ class HttpEngine:
                 await asyncio.sleep(delay)
             try:
                 result, retry_delay = await self._curl_attempt(
-                    method, url, headers, data, json_body, allow_redirects, attempt
+                    method, url, headers, data, json_body, allow_redirects, attempt, wire_charge
                 )
                 if retry_delay is not None:
                     delay = retry_delay
@@ -942,6 +993,9 @@ class HttpEngine:
                     json_body=json_body,
                     allow_redirects=allow_redirects,
                     cache=cache,
+                    test_id=wire_charge.test_id if wire_charge else "",
+                    point_key=wire_charge.point_key if wire_charge else "",
+                    confirmation=wire_charge.confirmation if wire_charge else False,
                 )
             except asyncio.TimeoutError:
                 delay = min(8.0, 0.6 * (2 ** attempt))
@@ -984,6 +1038,7 @@ class HttpEngine:
         json_body: Optional[Dict[str, Any]],
         allow_redirects: bool,
         attempt: int,
+        wire_charge: Optional[_WireCharge] = None,
     ) -> Tuple[HttpResponse, Optional[float]]:
         """One curl attempt; the second value is a retry delay, or ``None``."""
         host = (urlsplit(url).hostname or "").lower()
@@ -994,7 +1049,7 @@ class HttpEngine:
         async with host_semaphore, self.semaphore:
             assert self.session is not None
             exchange = await self._curl_follow_redirects(
-                url, method, headers, data, json_body, allow_redirects
+                url, method, headers, data, json_body, allow_redirects, wire_charge
             )
             if isinstance(exchange, HttpResponse):
                 return exchange, None
@@ -1044,6 +1099,7 @@ class HttpEngine:
         data: Optional[Any],
         json_body: Optional[Dict[str, Any]],
         allow_redirects: bool,
+        wire_charge: Optional[_WireCharge] = None,
     ) -> Any:
         """Follow same-scope redirects; returns a tuple or a terminal HttpResponse."""
         assert self.session is not None
@@ -1055,6 +1111,9 @@ class HttpEngine:
         sent_headers: Dict[str, str] = {}
         sent_body = ""
         for redirect_count in range(11):
+            if not await self._charge_wire(current_url, wire_charge):
+                self.stats.errors += 1
+                return HttpResponse(url=current_url, error="request budget exhausted")
             await self._apply_rate_limit(urlsplit(current_url).hostname or "")
             request_headers, sent_body = self._sent_request(
                 current_url, headers, current_data, current_json

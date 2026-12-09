@@ -234,11 +234,16 @@ from xoxss.scan.differential import (
     ResponseSnapshot,
 )
 from xoxss.scan.test_plan import build_test_plan
+from xoxss.scan.finding_policy import normalize_finding_evidence
+from xoxss.scan.mass import MASS_PARAMETERS as MASS_PARAMETERS
+from xoxss.scan.mass import MASS_PAYLOADS as MASS_PAYLOADS
+from xoxss.scan.mass import gather_targets as gather_targets
+from xoxss.scan.mass import run_mass as run_mass
+from xoxss.scan.mass import cookies_from_text, parse_cookie_file, parse_cookies, parse_headers
 from xoxss.scan.reflection import (
     ReflectionInfo,
     analyze_reflection,
     browser_prequalified,
-    http_executable,
 )
 from xoxss.analysis.dangling import build_dangling_payloads, detect_dangling
 from xoxss.detection.header_injection import (
@@ -330,7 +335,6 @@ from xoxss.utils.console import (
     VERSION,
     Console,
     bcolors,
-    briefing_rows,
     mark_ai_payload,
     slugify,
     truncate,
@@ -351,6 +355,8 @@ from xoxss.analysis.mutation_probe import (
 )
 from xoxss.analysis.payload_grammar import assemble_variants
 from xoxss.engine.crawler import CrawlerMixin
+from xoxss.scan.briefing import BriefingMixin
+from xoxss.scan.recon_ops import ReconMixin
 from xoxss.detection.dom_static import (
     DomScript,
     HAS_BS4,
@@ -400,7 +406,7 @@ def fingerprint_identity(material: str) -> str:
     return hashlib.sha256((material or "anonymous").encode("utf-8", "replace")).hexdigest()[:16]
 
 
-class XSSScanner(CrawlerMixin, SummaryMixin):
+class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
     def __init__(
         self,
         target: str,
@@ -497,8 +503,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             saved_diffs = self.state.extra.get("diff_observations")
             if isinstance(saved_diffs, list):
                 self.diff_observations = list(saved_diffs)[-500:]
-        except Exception:
-            pass
+        except Exception as exc:
+            self._detector_failed("state_resume", exc, stage="marker/diff import")
         # A corpus can hold thousands of entries; when several targets are scanned
         # in one run, parse it once and share the read-only engine.
         cached_payloads = getattr(args, "_payload_engine", None)
@@ -513,7 +519,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             )
             try:
                 args._payload_engine = cached_payloads
-            except Exception:
+            except (AttributeError, TypeError):
+                # Frozen/slotted args objects simply skip the shared cache.
                 pass
         # Framework bypasses are registered per target; fork the cached engine
         # so one target's registrations never leak into the next target's pool.
@@ -824,111 +831,24 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
 
     @staticmethod
     def _parse_headers(values: Optional[Sequence[str]]) -> Dict[str, str]:
-        headers: Dict[str, str] = {}
-        for item in values or []:
-            if ":" in item:
-                name, value = item.split(":", 1)
-                headers[name.strip()] = value.strip()
-        return headers
+        return parse_headers(values)
 
     @staticmethod
     def _cookies_from_text(text: str) -> Dict[str, str]:
         """Parse ``name=value`` pairs from a header string or line set."""
-        cookies: Dict[str, str] = {}
-        value = (text or "").strip()
-        if value.lower().startswith("cookie:"):
-            value = value.split(":", 1)[1]
-        for chunk in re.split(r"[;\r\n]+", value):
-            chunk = chunk.strip()
-            if not chunk or chunk.startswith("#") or "=" not in chunk:
-                continue
-            name, cookie_value = chunk.split("=", 1)
-            name = name.strip()
-            if name:
-                cookies[name] = cookie_value.strip()
-        return cookies
+        return cookies_from_text(text)
 
     @staticmethod
     def _parse_cookie_file(path: Path) -> Dict[str, str]:
-        """Parse JSON, Netscape or header/line cookie files.
-
-        Supported shapes:
-
-        * JSON object ``{"name": "value"}`` or Playwright-style
-          ``{"cookies": [{"name": ..., "value": ...}]}``
-        * JSON array of ``[name, value]`` pairs or ``{"name", "value"}`` objects
-        * Netscape ``cookies.txt`` (7 tab-separated fields)
-        * plain ``name=value`` lines (or a ``Cookie:`` header)
-        """
-        try:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
-        except Exception:
-            return {}
-        stripped = text.lstrip()
-        if stripped.startswith(("[", "{")):
-            try:
-                payload = json.loads(stripped)
-            except Exception:
-                payload = None
-            cookies: Dict[str, str] = {}
-            if isinstance(payload, dict):
-                raw = payload.get("cookies")
-                if isinstance(raw, list):
-                    for item in raw:
-                        if isinstance(item, dict) and item.get("name"):
-                            cookies[str(item["name"])] = str(item.get("value", ""))
-                else:
-                    for name, value in payload.items():
-                        if isinstance(value, (str, int, float)):
-                            cookies[str(name)] = str(value)
-            elif isinstance(payload, list):
-                for item in payload:
-                    if isinstance(item, dict) and item.get("name"):
-                        cookies[str(item["name"])] = str(item.get("value", ""))
-                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                        cookies[str(item[0])] = str(item[1])
-            if cookies:
-                return cookies
-        cookies = {}
-        for line in text.splitlines():
-            line = line.rstrip("\r\n")
-            if not line.strip():
-                continue
-            # Netscape format: #HttpOnly_ prefix is data, plain # is a comment.
-            if line.startswith("#HttpOnly_"):
-                line = line[len("#HttpOnly_"):]
-            elif line.lstrip().startswith("#"):
-                continue
-            if "\t" in line:
-                fields = line.split("\t")
-                if len(fields) >= 7 and fields[5].strip():
-                    cookies[fields[5].strip()] = fields[6].strip()
-                    continue
-            cookies.update(XSSScanner._cookies_from_text(line))
-        return cookies
+        """Parse JSON, Netscape or header/line cookie files (see scan.mass)."""
+        return parse_cookie_file(path)
 
     @staticmethod
     def _parse_cookies(
         values: Optional[Sequence[str]],
         files: Optional[Sequence[str]] = None,
     ) -> Dict[str, str]:
-        cookies: Dict[str, str] = {}
-        for item in values or []:
-            if not item:
-                continue
-            candidate = Path(item).expanduser()
-            try:
-                is_file = candidate.is_file()
-            except OSError:
-                is_file = False
-            if is_file:
-                cookies.update(XSSScanner._parse_cookie_file(candidate))
-                continue
-            cookies.update(XSSScanner._cookies_from_text(item))
-        for item in files or []:
-            candidate = Path(item).expanduser()
-            cookies.update(XSSScanner._parse_cookie_file(candidate))
-        return cookies
+        return parse_cookies(values, files)
 
     def transform_payload(self, payload: str) -> str:
         """Apply the tamper transform and the optional encoder chain."""
@@ -1333,8 +1253,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 self.baselines.import_state(raw_baselines)
             if not self.outcome:
                 self.outcome = str(self.state.extra.get("scan_outcome") or "")
-        except Exception:
-            pass
+        except Exception as exc:
+            self._detector_failed("state_resume", exc, stage="checkpoint import")
 
     # -- 401/403 access-control bypass --------------------------------------------------
     def _bypass_result_for(self, url: str) -> Optional[Any]:
@@ -1948,340 +1868,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
         if all(existing.key() != point.key() for existing in candidates):
             candidates.append(point)
 
-    async def recon_seeds(self) -> List[str]:
-        """Run optional passive/active reconnaissance and return extra URLs."""
-        if not HAS_RECON:
-            return []
-        modes = self._recon_modes()
-        if not any(modes.values()):
-            return []
-
-        parts = urlsplit(self.target)
-        host = parts.hostname or ""
-        domain = root_domain(host) if root_domain else host
-        scheme = parts.scheme or "https"
-        extra: List[str] = []
-
-        if modes["subdomains"] and SubdomainFinder is not None:
-            extra.extend(await self._recon_subdomains(domain, scheme))
-        if modes["passive"] and PassiveURLCollector is not None:
-            extra.extend(await self._recon_passive(domain))
-        if modes["openapi"] and OpenAPIFinder is not None:
-            extra.extend(await self._recon_openapi())
-        if modes["fuzz"] and DirFuzzer is not None:
-            extra.extend(await self._recon_fuzz())
-        if modes["mine"] and ParameterMiner is not None:
-            extra.extend(await self._recon_mine())
-        if modes["external"] and ExternalToolkit is not None:
-            extra.extend(await self._recon_external(domain, scheme))
-
-        return self._finalize_recon(extra)
-
-    def _recon_modes(self) -> Dict[str, bool]:
-        """Which optional recon sources the operator requested."""
-        return {
-            "subdomains": bool(getattr(self.args, "subdomains", False))
-            or int(getattr(self.args, "subdomain_brute", 0) or 0) > 0,
-            "passive": bool(getattr(self.args, "passive_urls", False)),
-            "openapi": bool(getattr(self.args, "openapi", False)),
-            "fuzz": bool(getattr(self.args, "fuzz_paths", False)),
-            "mine": bool(getattr(self.args, "mine_params", False)),
-            "external": bool(getattr(self.args, "external_tools", False)),
-        }
-
-    async def _recon_subdomains(self, domain: str, scheme: str) -> List[str]:
-        self.console.rule("subdomain enumeration")
-        try:
-            assert SubdomainFinder is not None
-            finder = SubdomainFinder(
-                self.http,
-                self.console,
-                timeout=max(8.0, self.args.timeout),
-                limit=max(100, self.args.max_urls * 2),
-            )
-            report = await finder.enumerate(
-                domain, brute_limit=max(0, int(getattr(self.args, "subdomain_brute", 0) or 0))
-            )
-            self.subdomains = sorted(list(report.resolved))
-            self.stats.subdomains = len(self.subdomains)
-            self.state.extra["subdomains"] = self.subdomains[:5000]
-            self.console.ok(
-                f"Subdomain enumeration complete: {len(self.subdomains)} subdomain(s) discovered"
-            )
-            for error in report.errors[:5]:
-                self.console.warn(f"Subdomain source failed: {error}", important=False)
-            if not self.subdomains and report.errors:
-                self.console.warn(
-                    f"Subdomain enumeration incomplete: all {len(report.errors)} source(s) failed",
-                    important=False,
-                )
-            return [urlunsplit((scheme, sub, "/", "", "")) for sub in self.subdomains]
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error("subdomain enumeration", exc)
-            return []
-
-    async def _recon_passive(self, domain: str) -> List[str]:
-        self.console.rule("passive url collection")
-        try:
-            assert PassiveURLCollector is not None
-            collector = PassiveURLCollector(
-                self.http,
-                self.console,
-                timeout=max(10.0, self.args.timeout),
-                limit=max(100, self.args.max_urls * 3),
-            )
-            report = await collector.collect(domain, scope_filter=self.scope.in_scope)
-            self.passive_urls = sorted(list(report.urls))
-            self.stats.passive_urls = len(self.passive_urls)
-            self.stats.discovered_params = max(
-                self.stats.discovered_params, len(report.parameters)
-            )
-            self.state.extra["passive_urls"] = self.passive_urls[:5000]
-            self.state.extra["passive_parameters"] = report.parameters[:2000]
-            self.console.ok(
-                f"Passive URL collection complete: {len(self.passive_urls)} URL(s), "
-                f"{len(report.parameters)} parameter(s) discovered"
-            )
-            for error in report.errors[:5]:
-                self.console.warn(f"Passive URL source failed: {error}", important=False)
-            if not self.passive_urls and report.errors:
-                self.console.warn(
-                    f"Passive URL collection incomplete: all {len(report.errors)} source(s) failed",
-                    important=False,
-                )
-            return list(self.passive_urls)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error("passive URL collection", exc)
-            return []
-
-    async def _recon_openapi(self) -> List[str]:
-        self.console.rule("openapi discovery")
-        try:
-            assert OpenAPIFinder is not None
-            finder = OpenAPIFinder(
-                self.http, self.console, timeout=max(5.0, self.args.timeout)
-            )
-            operations = await finder.discover(self.target)
-            self.api_operations = list(operations)
-            self.state.extra["openapi_operations"] = [
-                operation.to_dict() for operation in operations[:500]
-            ]
-            if operations:
-                self.console.ok(
-                    f"OpenAPI discovery complete: {len(operations)} operation(s) discovered"
-                )
-            return [operation.url for operation in operations]
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error("OpenAPI discovery", exc)
-            return []
-
-    async def _recon_fuzz(self) -> List[str]:
-        self.console.rule("path fuzzing")
-        try:
-            assert DirFuzzer is not None
-            fuzzer = DirFuzzer(
-                self.http,
-                self.console,
-                wordlist=getattr(self.args, "endpoint_wordlist", None),
-                extensions=tuple(getattr(self.args, "fuzz_extensions", None) or ("",)),
-                concurrency=min(10, max(1, self.args.concurrency)),
-                limit=min(500, max(50, self.args.max_urls)),
-                timeout=max(5.0, self.args.timeout),
-            )
-            fuzz_results = await fuzzer.discover(
-                self.target,
-                recursive=bool(getattr(self.args, "fuzz_recursive", False)),
-                max_depth=max(1, int(getattr(self.args, "crawl_depth", 3) or 3)),
-            )
-            self.stats.fuzzed_paths = len(fuzz_results)
-            self.state.extra["fuzz_results"] = [
-                item.to_dict() for item in fuzz_results[:2000]
-            ]
-            for fuzz_result in fuzz_results:
-                self._record_endpoint(fuzz_result.url, "fuzz")
-            if (
-                not fuzz_results
-                and int(getattr(fuzzer, "baseline_status", 0) or 0) in (401, 403, 429)
-            ):
-                self.console.warn(
-                    f"Path fuzzing indistinguishable: calibration and probe paths all "
-                    f"returned HTTP {fuzzer.baseline_status} (target appears WAF-blocked); "
-                    f"0 paths is not evidence that nothing exists",
-                    important=False,
-                )
-            else:
-                self.console.ok(
-                    f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered"
-                )
-            return [fuzz_result.url for fuzz_result in fuzz_results]
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error("path fuzzing", exc)
-            return []
-
-    async def _recon_mine(self) -> List[str]:
-        self.console.rule("parameter mining")
-        try:
-            assert ParameterMiner is not None
-            miner = ParameterMiner(
-                self.http,
-                self.console,
-                marker=unique_token("p", 6),
-                concurrency=min(8, max(1, self.args.concurrency)),
-                timeout=max(5.0, self.args.timeout),
-            )
-            names = list(PARAM_WORDS)[
-                : max(1, int(getattr(self.args, "fuzz_param_limit", 10)) * 4)
-            ]
-            # Mine every known parameterised URL, not only the seed: the passive
-            # collector usually supplies the interesting ones.
-            mine_targets: List[str] = [self.target]
-            for candidate in self.passive_urls:
-                if "?" in candidate and self.scope.in_scope(candidate):
-                    mine_targets.append(candidate)
-            mine_targets = list(dict.fromkeys(mine_targets))[
-                : max(1, min(25, int(getattr(self.args, "max_param_targets", 100) or 100)))
-            ]
-            discovered = await miner.mine(mine_targets, names)
-            self.stats.discovered_params = max(
-                self.stats.discovered_params, len(discovered)
-            )
-            self.state.extra["mined_parameters"] = [
-                item.to_dict() for item in discovered[:2000]
-            ]
-            mined_urls: List[str] = []
-            for item in discovered:
-                self._mined_params.setdefault(item.url, []).append(item.name)
-                separator = "&" if "?" in item.url else "?"
-                mined_urls.append(f"{item.url}{separator}{item.name}=1")
-            self.console.ok(
-                f"Parameter mining complete: {len(discovered)} parameter(s) discovered"
-            )
-            return mined_urls
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error("parameter mining", exc)
-            return []
-
-    async def _recon_external(self, domain: str, scheme: str) -> List[str]:
-        extra: List[str] = []
-        toolkit = ExternalToolkit(
-            self.console,
-            timeout=max(30.0, self.args.timeout * 6),
-            max_results=max(100, self.args.max_urls * 2),
-        )
-        self.external_summary = toolkit.summary()
-        self.console.info(
-            f"External recon tools: {self.external_summary}", important=False
-        )
-        hosts = await self._recon_call(
-            "external subdomain enumeration", toolkit.subdomains(domain), []
-        )
-        if hosts:
-            live = await self._recon_call(
-                "external live-host probing", toolkit.live_hosts(hosts), []
-            )
-            discovered_hosts = live or [
-                urlunsplit((scheme, hostname, "/", "", "")) for hostname in hosts
-            ]
-            for url in discovered_hosts:
-                hostname = urlsplit(url).hostname or ""
-                if hostname and hostname not in self.subdomains:
-                    self.subdomains.append(hostname)
-            self.stats.subdomains = len(self.subdomains)
-            self.state.extra["subdomains"] = self.subdomains[:5000]
-            extra.extend(discovered_hosts)
-        urls = await self._recon_call("external URL collection", toolkit.urls(domain), [])
-        extra.extend(urls)
-        crawl = await self._recon_call(
-            "external browser-aware crawling",
-            toolkit.crawl(self.target, depth=min(3, max(1, self.args.crawl_depth))),
-            None,
-        )
-        if crawl is not None:
-            extra.extend(crawl.urls)
-        parameter_targets = list(dict.fromkeys(
-            [self.target, *(url for url in self.passive_urls if self.scope.in_scope(url))]
-        ))[: max(1, int(getattr(self.args, "max_param_targets", 100)))]
-        discovered_parameters = await self._recon_call(
-            "external parameter discovery", toolkit.parameters(parameter_targets), {}
-        )
-        external_parameter_state: Dict[str, List[str]] = {}
-        for endpoint, names in discovered_parameters.items():
-            if not self.scope.in_scope(endpoint):
-                continue
-            if HAS_PARAM_AUDIT and ParameterHarvester is not None:
-                parameter_report = ParameterHarvester(
-                    self.http, self.console, limit=max(1, self.args.max_urls)
-                ).from_names(endpoint, names, source="arjun/x8")
-                names = [candidate.name for candidate in parameter_report.candidates]
-            self._mined_params.setdefault(endpoint, []).extend(names)
-            self._mined_params[endpoint] = list(dict.fromkeys(self._mined_params[endpoint]))
-            for name in names:
-                if name not in self.discovered_param_names:
-                    self.discovered_param_names.append(name)
-            external_parameter_state[endpoint] = names
-            extra.append(endpoint)
-        if external_parameter_state:
-            self.stats.discovered_params += sum(
-                len(names) for names in external_parameter_state.values()
-            )
-            self.state.extra["external_parameters"] = external_parameter_state
-            self.console.info(
-                f"External parameter discovery: "
-                f"{sum(len(names) for names in external_parameter_state.values())} name(s) "
-                f"across {len(external_parameter_state)} endpoint(s)",
-                important=False,
-            )
-        self.state.extra["external_tools"] = self.external_summary
-        return extra
-
-    def _finalize_recon(self, extra: Sequence[str]) -> List[str]:
-        """Normalize, scope-check and deduplicate recon results."""
-        result: List[str] = []
-        seen: Set[str] = set()
-        for url in extra:
-            if not url or not self.scope.in_scope(url) or looks_like_dangerous(url):
-                continue
-            try:
-                normalized = normalize_url(url)
-            except ValueError:
-                continue
-            if not normalized or normalized in seen:
-                continue
-            seen.add(normalized)
-            result.append(url)
-            self._record_endpoint(url, "recon")
-        if result:
-            self.console.info(
-                f"Reconnaissance added {len(result)} URL(s)", important=False
-            )
-        return result[: max(1, self.args.max_urls)]
-
-    async def _recon_call(self, label: str, operation: Any, default: Any) -> Any:
-        """Isolate optional recon source failures so one tool cannot suppress others."""
-        try:
-            return await operation
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_recon_error(label, exc)
-            return default
-
-    def _record_recon_error(self, label: str, error: Exception) -> None:
-        errors = self.state.extra.setdefault("recon_errors", [])
-        if isinstance(errors, list) and len(errors) < 100:
-            errors.append({"source": label, "error": str(error)[:1000]})
-        self.console.warn(f"{label} failed: {error}")
-
     async def _endpoints_from_scripts(self, scripts: Sequence[DomScript], page_url: str) -> List[str]:
         endpoints: List[str] = []
         for script in scripts:
@@ -2879,8 +2465,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                     page_content = cached_page.text
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                self._detector_failed("spa_crawl", exc, stage="page fetch", url=url)
             routes = spa_crawler.discover_routes(page_content)
             if not routes:
                 return
@@ -3698,8 +3284,11 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                         f"Planner deferred low-signal candidate: {truncate(location, 120)}"
                     )
                     return None
-        except Exception:
-            pass
+        except Exception as exc:
+            # Baseline/observation/planner failure must not kill the probe,
+            # but it must be visible: falling through continues the
+            # investigation, so record it instead of swallowing it.
+            self._detector_failed("reflection_planner", exc, stage="canary decision", url=location)
         return info, probe, response
 
     async def _try_polyglots(
@@ -4664,8 +4253,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 elapsed = max(0.0, time.monotonic() - start)
                 try:
                     await self.budget.settle_browser_lease(lease, elapsed)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # A failed settle leaks the reservation: record it so the
+                    # accounting gap is visible instead of silently absorbed.
+                    self._detector_failed("browser_lease_settle", exc, stage="finally")
 
     async def _confirm_in_browser_impl(
         self,
@@ -4776,8 +4367,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
         try:
             self.state.extra["marker_registry"] = self.markers.export_state()
             self.state.extra.setdefault("run_seed", self.run_seed)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._detector_failed("marker_state_persist", exc)
 
     async def _get_baseline_snapshot(self, point) -> tuple[Optional[ResponseSnapshot], str, str, bool]:
         """Capture or reuse a safe baseline for a point.
@@ -4896,8 +4487,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                         candidate.score = int(score.score)
                         candidate.priority = str(score.discovery_priority or candidate.priority)
                         candidate.context = str(context_hint or candidate.context)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._detector_failed("diff_scheduler_update", exc, stage="score writeback")
                 obs.reasons = [*list(obs.reasons), f"priority:{score.score}"]
                 decision = self.investigation_planner.plan(
                     score,
@@ -4909,8 +4500,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                 self.investigation_decisions.append(decision.to_dict())
                 self._last_decision = decision
                 self.state.extra["investigation_decisions"] = self.investigation_decisions[-500:]
-            except Exception:
-                pass
+            except Exception as exc:
+                self._detector_failed("diff_observation", exc, stage="investigation decision")
             self.diff_observations.append(obs.to_dict())
             self.state.extra["diff_observations"] = self.diff_observations[-500:]
             self.state.extra["marker_registry"] = self.markers.export_state()
@@ -4938,30 +4529,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
             )
             return False
         # Evidence-state normalization/guard (backward compatible).
-        if not getattr(finding, "root_cause_key", ""):
-            finding.root_cause_key = finding.dedupe_key()
-        if getattr(finding, "evidence_level", -1) < 0:
-            finding.evidence_level = finding._default_evidence_level()
-        if not getattr(finding, "evidence_state", ""):
-            finding.evidence_state = finding._default_evidence_state()
-        # Hard guard: "confirmed" requires execution evidence level.
-        if str(getattr(finding, "confidence", "")).lower() == "confirmed" and int(getattr(finding, "evidence_level", 0)) < 3:
-            # keep as observed but not confirmed
-            finding.evidence_state = "needs_review"
-            finding.confidence = "high"
-            finding.confidence_rationale = (finding.confidence_rationale or "") + " [downgraded: missing execution evidence]"
-        # Record transition/history
-        try:
-            history = list(getattr(finding, "state_history", []) or [])
-            history.append({
-                "timestamp": finding.timestamp,
-                "to": finding.evidence_state,
-                "evidence_level": finding.evidence_level,
-                "confidence": finding.confidence,
-            })
-            finding.state_history = history[-50:]  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        normalize_finding_evidence(finding)
         dedupe = finding.dedupe_key()
         existing = self._finding_index.get(dedupe)
         if existing is not None:
@@ -6195,8 +5763,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
                         self.console.debug(f"Automated CSP vector: {bp[:60]}...")
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._detector_failed("csp_bypass", exc, stage="automated vectors", url=url)
 
             # Trusted Types directive audit (--trusted-types)
             if getattr(self.args, "trusted_types", False):
@@ -6235,8 +5803,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
         introspection_open = False
         try:
             introspection_open = analyzer.check_introspection(body)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._detector_failed("graphql", exc, stage="introspection check", url=url)
         # Generate ready-to-run XSS test operations for the operator.  They are
         # intentionally not sent automatically: GraphQL mutations can change
         # state, so execution stays an explicit manual step.
@@ -6786,76 +6354,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin):
         return None
 
     # -- summary ----------------------------------------------------------------------
-    def _print_briefing(self) -> bool:
-        """Render the operation briefing; returns False when output is plain."""
-        if self.console.quiet or _ui is None or not _ui.enabled():
-            return False
-        rows = briefing_rows(self.args, self.target)
-        if not rows:
-            return False
-
-        label_width = max(len(label) for label, _ in rows)
-        width = min(88, max(56, self.console._width() - 2))
-        # panel() clamps to the terminal width (and floors at 34); value
-        # truncation must use that effective outer width or long values
-        # overflow the right border and wrap the box.
-        outer = max(34, min(width, _ui.safe_width() - 2))
-        max_val_len = outer - label_width - 10
-
-        formatted_lines: List[str] = []
-        for label, raw_val in rows:
-            lbl = _ui.paint(label.ljust(label_width), _ui.CYAN, _ui.BOLD)
-            sep = _ui.paint("›", "\033[38;5;242m")
-
-            if label == "TARGET":
-                styled_val = _ui.paint(raw_val, _ui.WHITE, _ui.BOLD)
-            elif label == "PROFILE":
-                parts = [p.strip() for p in raw_val.split("/") if p.strip()]
-                if len(parts) >= 1:
-                    prof = _ui.paint(parts[0], _ui.YELLOW, _ui.BOLD)
-                    rest_parts = [prof]
-                    for p in parts[1:]:
-                        if "headless" in p or "headed" in p or "http-only" in p:
-                            rest_parts.append(_ui.paint(p, _ui.WHITE))
-                        else:
-                            rest_parts.append(_ui.paint(p, _ui.GREY))
-                    styled_val = f" {_ui.paint('•', _ui.GREY_DARK)} ".join(rest_parts)
-                else:
-                    styled_val = raw_val
-            elif label == "VECTORS":
-                if "(+" in raw_val:
-                    base, extra = raw_val.rsplit("(+", 1)
-                    count = extra.strip().split()[0].rstrip(")") if extra.strip() else ""
-                    styled_val = _ui.paint(base.rstrip(), _ui.WHITE) + " " + _ui.paint(f"(+{count} more)", _ui.CYAN, _ui.BOLD)
-                else:
-                    styled_val = _ui.paint(raw_val, _ui.WHITE)
-            elif label == "EVIDENCE":
-                dot_color = _ui.YELLOW if "HTTP-only" in raw_val else _ui.GREEN
-                styled_val = _ui.paint("\u25cf", dot_color) + " " + _ui.paint(raw_val, _ui.WHITE)
-            elif label == "ARTIFACTS":
-                if "->" in raw_val:
-                    fmt, dest = raw_val.split("->", 1)
-                    styled_val = _ui.paint(fmt.strip(), _ui.GREY) + " " + _ui.paint("→", _ui.BRAND_BRIGHT) + " " + _ui.paint(dest.strip(), _ui.CYAN)
-                else:
-                    styled_val = _ui.paint(raw_val, _ui.GREY)
-            elif label == "OOB":
-                styled_val = _ui.paint(raw_val, _ui.CYAN, _ui.BOLD)
-            else:
-                styled_val = raw_val
-
-            vis_len = len(_ui.strip_ansi(styled_val))
-            if vis_len > max_val_len and max_val_len > 10:
-                plain = _ui.strip_ansi(styled_val)
-                styled_val = plain[:max_val_len - 1] + "…"
-
-            formatted_lines.append(f" {lbl}  {sep}  {styled_val}")
-
-        self.console.raw("")
-        card = _ui.panel("Operation Briefing", formatted_lines, width=width, accent=_ui.BRAND, style="badge")
-        self.console.raw(card)
-        self.console.raw("")
-        return True
-
     def _detector_failed(
         self,
         detector: str,
@@ -7005,248 +6503,9 @@ def install_uvloop() -> None:
         import uvloop  # type: ignore
 
         uvloop.install()
-    except Exception:
+    except (ImportError, RuntimeError, OSError, AttributeError):
+        # Optional accelerator: absence or a running loop is not a failure.
         pass
-
-
-def gather_targets(args: argparse.Namespace, console: Console) -> Optional[List[str]]:
-    """Read targets from arguments, ``--target-list`` or a piped stdin stream."""
-    targets: List[str] = []
-    if args.target_list:
-        try:
-            with open(args.target_list, "r", encoding="utf-8-sig", errors="replace") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        targets.append(line)
-        except OSError as exc:
-            console.error(f"Cannot read target list {args.target_list}: {exc}")
-            return None
-    targets.extend(args.target or [])
-
-    if not targets and not sys.stdin.isatty():
-        try:
-            targets.extend(
-                line.strip()
-                for line in sys.stdin
-                if line.strip() and not line.lstrip().startswith("#")
-            )
-            if targets:
-                console.info(f"Read {len(targets)} target(s) from stdin", important=False)
-        except OSError as exc:
-            console.error(f"Cannot read targets from stdin: {exc}")
-            return None
-
-    unique_targets: List[str] = []
-    seen_targets: Set[str] = set()
-    for target in targets:
-        cleaned = target.strip()
-        key = cleaned.lower().rstrip("/")
-        if cleaned and key not in seen_targets:
-            seen_targets.add(key)
-            unique_targets.append(cleaned)
-    return unique_targets
-
-
-# Stateless "mass" mode: one request per parameter, no crawl, no browser, no state.
-# Payloads use the same quote-free marker as the full scanner so a hit is still
-# distinguishable from a benign reflection, but the check stays substring-based.
-MASS_PAYLOADS: Tuple[str, ...] = (
-    "<script>{m}</script>",
-    '\"><img src=x onerror={m}>',
-    "'>\"><svg onload={m}>",
-    "javascript:{m}//",
-)
-
-MASS_PARAMETERS: Tuple[str, ...] = (
-    "q",
-    "s",
-    "search",
-    "query",
-    "id",
-    "pagina",
-    "page",
-    "lang",
-    "callback",
-    "url",
-    "redirect",
-    "next",
-)
-
-
-
-
-async def run_mass(args: argparse.Namespace, console: Console) -> Tuple[int, int]:
-    """Fast reflected-XSS sweep for very large URL lists.
-
-    Deliberately narrow: existing query parameters are rewritten one at a time,
-    URLs without a query get a short list of common parameter names, and only
-    HTTP evidence is collected.  This is the path for tens of thousands of URLs;
-    the full scanner remains the path for browser-confirmed findings.
-    """
-    targets = gather_targets(args, console)
-    if targets is None:
-        return 1, 0
-    if not targets:
-        console.error("No target supplied. Run with --help for usage.")
-        return 1, 0
-
-    stats = ScanStats(urls_total=len(targets))
-    engine = PayloadEngine(
-        console,
-        args.payload_file,
-        remote_files=getattr(args, "payload_files", None),
-        corpus_dirs=getattr(args, "payload_dir", None),
-        lazy_payloads=getattr(args, "lazy_payloads", True),
-        catalog_payloads=getattr(args, "payload_catalog", True),
-    )
-    scopes = [
-        Scope(target, args.allow_subdomains, args.include, args.exclude)
-        for target in targets
-    ]
-    http = HttpEngine(
-        console,
-        stats,
-        headers=XSSScanner._parse_headers(args.headers),
-        cookies=XSSScanner._parse_cookies(args.cookies, getattr(args, "cookie_file", None)),
-        timeout=args.timeout,
-        retries=args.retries,
-        rate=args.rate_limit,
-        concurrency=args.concurrency,
-        proxy=args.proxy,
-        insecure=args.insecure,
-        redirect_scope=lambda candidate: any(scope.in_scope(candidate) for scope in scopes),
-        max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
-        cache_url=getattr(args, "cache_url", ""),
-        cache_ttl=getattr(args, "cache_ttl", 60.0),
-        cache_size=getattr(args, "cache_size", 512),
-        http2=getattr(args, "http2", False),
-        impersonate=getattr(args, "impersonate", None),
-    )
-    custom_params = [
-        item.strip()
-        for item in str(getattr(args, "mass_params", "") or "").split(",")
-        if item.strip()
-    ]
-    fallback_params = custom_params or list(MASS_PARAMETERS)
-    payload_budget = max(1, int(getattr(args, "mass_payloads", 4) or 4))
-    templates = list(MASS_PAYLOADS)[:payload_budget]
-    if len(templates) < payload_budget:
-        templates.extend(engine.payloads_for("generic", limit=payload_budget - len(templates)))
-    templates = list(dict.fromkeys(templates))
-
-    jsonl_path = getattr(args, "jsonl", None)
-    jsonl_handle = None
-    if jsonl_path:
-        try:
-            Path(jsonl_path).parent.mkdir(parents=True, exist_ok=True)
-            # Findings stream to a local operator file; each append is a
-            # line-buffered write (microseconds on local disk) and awaiting a
-            # worker thread per finding would serialise the scan hot path.
-            jsonl_handle = open(jsonl_path, "a", encoding="utf-8")  # noqa: ASYNC230
-        except OSError as exc:
-            console.error(f"Cannot write JSONL output {jsonl_path}: {exc}")
-            return 1, 0
-
-    actionable = 0
-    lock = asyncio.Lock()
-
-    def emit(finding: Finding) -> None:
-        nonlocal actionable
-        stats.findings += 1
-        if finding.confidence in ("confirmed", "high"):
-            actionable += 1
-        if jsonl_handle is not None:
-            jsonl_handle.write(json.dumps(finding.to_dict(), ensure_ascii=False) + "\n")
-            jsonl_handle.flush()
-
-    async def sweep(url: str) -> None:
-        if not re.match(r"^https?://", url, re.IGNORECASE):
-            url = "http://" + url
-        parts = urlsplit(url)
-        params = [name for name, _value in parse_qsl(parts.query, keep_blank_values=True)]
-        if not params:
-            params = fallback_params[:6]
-        for param in dict.fromkeys(params):
-            for template in templates:
-                token = unique_token("m", 8)
-                payload = engine.render(template, token, "html")
-                payload = apply_tamper(payload, getattr(args, "tamper", None))
-                chain = getattr(args, "encoder", None) or []
-                if chain and HAS_RECON and apply_encoder_chain is not None:
-                    payload = apply_encoder_chain(payload, chain)
-                probe_url = replace_query_param(url, param, payload)
-                response = await http.get(probe_url, cache=False)
-                if response.error or not response.text:
-                    continue
-                content_type = response.header("content-type", "")
-                info = analyze_reflection(
-                    response.text, token, payload, content_type
-                )
-                if not http_executable(info, content_type):
-                    # Mass mode never launches a browser, so a candidate that
-                    # cannot execute as a document (JSON, text/plain, dead zone)
-                    # would be an inflated find.
-                    continue
-                finding = Finding(
-                    kind="Reflected XSS (HTTP evidence)",
-                    url=probe_url,
-                    parameter=param,
-                    method="GET",
-                    payload=payload,
-                    evidence=f"marker reflected unescaped ({info.detail})",
-                    confidence="high",
-                    confidence_rationale=(
-                        "Delimiters survived verbatim in an executable context; mass mode "
-                        "does not attempt browser confirmation."
-                    ),
-                    context=info.context,
-                    detail="mass mode: browser confirmation not attempted",
-                    tags=["mass"],
-                    subkey=param,
-                    source="query",
-                    poc_url=probe_url,
-                    request=response.request_dict(param),
-                    response_status=response.status or 0,
-                    response_excerpt=response_excerpt(response.text, token),
-                )
-                async with lock:
-                    console.finding(finding)
-                    emit(finding)
-                break
-
-    try:
-        await http.start()
-        semaphore = asyncio.Semaphore(max(1, args.concurrency))
-
-        async def worker(target: str) -> None:
-            async with semaphore:
-                try:
-                    await sweep(target)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    console.debug(f"mass: {target}: {exc}")
-                finally:
-                    stats.urls_done += 1
-                    if stats.urls_done % 500 == 0:
-                        console.info(
-                            f"mass: {stats.urls_done}/{len(targets)} URLs, "
-                            f"{stats.findings} finding(s)",
-                            important=False,
-                        )
-
-        await asyncio.gather(*(worker(target) for target in targets))
-        console.info(
-            f"mass complete: {stats.urls_done} URL(s), {stats.requests} request(s), "
-            f"{actionable} actionable finding(s)",
-            important=True,
-        )
-    finally:
-        await http.close()
-        if jsonl_handle is not None:
-            jsonl_handle.close()
-    return 0, actionable
 
 
 def _build_param_http(

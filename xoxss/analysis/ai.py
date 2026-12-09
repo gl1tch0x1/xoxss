@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from xoxss.scan.safety import sanitize_payload as _sanitize_exfiltration
+
 DEFAULT_AI_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_AI_MODEL = "deepseek/deepseek-chat"
 DEFAULT_AI_TIMEOUT = 60.0
@@ -209,11 +211,13 @@ def sanitize_payloads(
     limit: int = 8,
     max_length: int = 2000,
 ) -> List[str]:
-    """Bound model output and remove duplicates/markdown artefacts."""
+    """Bound model output, remove duplicates/markdown artefacts, and apply the
+    same exfiltration sanitiser as every other corpus (AI output is untrusted
+    input like any downloaded list; entries that cannot be made safe drop)."""
     result: List[str] = []
     seen = set()
     for raw in payloads:
-        payload = _strip_code_fence(str(raw or ""))
+        payload = _sanitize_exfiltration(_strip_code_fence(str(raw or "")))
         if not payload or len(payload) > max_length:
             continue
         if payload in seen:

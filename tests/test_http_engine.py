@@ -11,11 +11,12 @@ import asyncio
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterator, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 from urllib.parse import urlsplit
 
 import pytest
 
+from xoxss.core.budget import BudgetLedger, BudgetLimits
 from xoxss.core.finding import ScanStats
 from xoxss.core.http import HttpEngine, HttpResponse
 
@@ -401,3 +402,109 @@ def test_request_records_reproducible_details(fixture_server: FixtureServer) -> 
     assert request["method"] == "GET"
     assert request["url"].endswith("/echo")
     assert request["headers"].get("X-Test") == "kept"
+
+
+# --------------------------------------------------------------------------- #
+# Per-wire budget charging: redirects and retries are real HTTP exchanges
+# --------------------------------------------------------------------------- #
+
+
+def test_budget_charges_every_redirect_hop(fixture_server: FixtureServer) -> None:
+    ledger = BudgetLedger(BudgetLimits(max_requests=10))
+
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/redirect"))
+
+    result, stats = run_case(scenario, budget=ledger)
+    assert result.status == 200
+    assert stats.requests == 2
+    # The ledger counts wire exchanges too, not just logical calls.
+    assert ledger.state.requests == 2
+
+
+def test_budget_denies_the_second_redirect_hop(fixture_server: FixtureServer) -> None:
+    ledger = BudgetLedger(BudgetLimits(max_requests=1))
+
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/redirect"))
+
+    result, stats = run_case(scenario, budget=ledger)
+    assert result.error == "request budget exhausted"
+    assert stats.requests == 1
+    assert ledger.state.requests == 1
+
+
+def test_budget_charges_retry_attempts(fixture_server: FixtureServer) -> None:
+    fixture_server.state["retry_failures"] = 99
+    ledger = BudgetLedger(BudgetLimits(max_requests=2))
+
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/retry"))
+
+    result, stats = run_case(scenario, budget=ledger, retries=2)
+    assert result.error == "request budget exhausted"
+    assert stats.requests == 2
+    assert ledger.state.requests == 2
+
+
+class _FakeCurlResponse:
+    def __init__(self, status_code: int, url: str, headers: Dict[str, str] | None = None, content: bytes = b""):
+        self.status_code = status_code
+        self.url = url
+        self.headers = headers or {}
+        self.content = content
+        self.encoding = "utf-8"
+
+    def close(self) -> None:
+        return None
+
+
+class _FakeCurlSession:
+    def __init__(self, responses: list) -> None:
+        self._responses = list(responses)
+        self.calls: List[str] = []
+
+    async def request(self, method: str, url: str, **_options: Any) -> _FakeCurlResponse:
+        self.calls.append(url)
+        return self._responses.pop(0)
+
+
+def _curl_engine(ledger: BudgetLedger, session: _FakeCurlSession) -> HttpEngine:
+    engine = HttpEngine(StubConsole(), ScanStats(), budget=ledger, retries=0)
+    engine.transport = "curl"
+    engine.session = session  # type: ignore[assignment]
+    return engine
+
+
+def test_curl_budget_charges_every_redirect_hop() -> None:
+    async def scenario() -> Tuple[Any, BudgetLedger]:
+        ledger = BudgetLedger(BudgetLimits(max_requests=10))
+        session = _FakeCurlSession([
+            _FakeCurlResponse(302, "http://target.test/a", {"location": "/b"}),
+            _FakeCurlResponse(200, "http://target.test/b", {}, b"ok"),
+        ])
+        engine = _curl_engine(ledger, session)
+        result = await engine.get("http://target.test/a")
+        return result, ledger
+
+    result, ledger = asyncio.run(scenario())
+    assert result.status == 200
+    assert result.text == "ok"
+    assert ledger.state.requests == 2
+
+
+def test_curl_budget_denies_second_hop() -> None:
+    async def scenario() -> Tuple[Any, BudgetLedger, _FakeCurlSession]:
+        ledger = BudgetLedger(BudgetLimits(max_requests=1))
+        session = _FakeCurlSession([
+            _FakeCurlResponse(302, "http://target.test/a", {"location": "/b"}),
+            _FakeCurlResponse(200, "http://target.test/b", {}, b"ok"),
+        ])
+        engine = _curl_engine(ledger, session)
+        result = await engine.get("http://target.test/a")
+        return result, ledger, session
+
+    result, ledger, session = asyncio.run(scenario())
+    assert result.error == "request budget exhausted"
+    assert ledger.state.requests == 1
+    assert len(session.calls) == 1

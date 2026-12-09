@@ -1881,7 +1881,7 @@ def catalog_by_context(
     templates: List[str] = []
     for entry in exact:
         payload = sanitize_payload(entry.payload)
-        if payload in seen:
+        if not payload or payload in seen:
             continue
         seen.add(payload)
         templates.append(payload)
