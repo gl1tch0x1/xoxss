@@ -82,6 +82,13 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
     for status in statuses.values():
         name = str(status.get("status", "unknown")) if isinstance(status, dict) else "unknown"
         status_counts[name] = status_counts.get(name, 0) + 1
+    # Detector failures make the run's coverage incomplete; a report that omits
+    # them reads as "nothing to find" when the truth is "we stopped looking".
+    if scanner.stats.analyzer_errors:
+        coverage_notes.append(
+            f"{scanner.stats.analyzer_errors} detector(s) failed during the scan; "
+            "coverage is incomplete and a clean result is not evidence of a clean target"
+        )
     return {
         "tool": APP_NAME,
         "version": VERSION,
@@ -110,6 +117,9 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "waf": scanner.waf.names,
         "waf_blocking": scanner.waf.blocking,
         "stats": asdict(scanner.stats),
+        "detector_failures": [
+            failure.to_dict() for failure in scanner.diagnostics.failures
+        ],
         "endpoint_count": len(scanner.endpoints),
         "endpoints": sorted(scanner.endpoints)[:5000],
         "recon": {
@@ -153,7 +163,25 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "findings_total": len(getattr(scanner, "findings", []) or []),
         "min_confidence": getattr(getattr(scanner, "args", None), "min_confidence", None),
         "transformation_observations": scanner.mutation_findings[:1000],
+        "planner": {
+            "enabled": bool(getattr(scanner, "planner_enabled", True)),
+            "outcome": str(getattr(scanner, "outcome", "") or ""),
+            "scheduler": _safe_scheduler_stats(scanner),
+            "test_plans": list(getattr(scanner, "test_plans", []) or [])[-500:],
+        },
     }
+
+
+def _safe_scheduler_stats(scanner: XSSScanner) -> Dict[str, Any]:
+    scheduler = getattr(scanner, "scheduler", None)
+    stats = getattr(scheduler, "stats", None)
+    if not callable(stats):
+        return {}
+    try:
+        result = stats()
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        return {}
 
 
 def write_json_report(path: Path, scanner: XSSScanner) -> None:

@@ -278,16 +278,19 @@ def build_chains(findings: Sequence[Finding]) -> List[Chain]:
         lambda item: _kind(item).startswith("DOM XSS (static")
         or _kind(item).startswith("DOM XSS (taint"),
     )
-    if postmessage and (dom_flow or strongest_xss):
-        base = dom_flow or strongest_xss
+    # Narrow explicitly: ``dom_flow or strongest_xss`` still leaves the value
+    # Optional for a type checker, and a chain must never be built from a
+    # missing primitive (that path dereferenced ``None`` downstream).
+    dom_base = dom_flow if dom_flow is not None else strongest_xss
+    if postmessage is not None and dom_base is not None:
         chains.append(
             Chain(
                 name="XSS chain (postMessage -> DOM sink)",
                 finding=_chain_finding(
                     name="XSS chain (postMessage -> DOM sink)",
                     subkey="chain-postmessage-dom",
-                    base=base,
-                    primitives=(postmessage, base),
+                    base=dom_base,
+                    primitives=(postmessage, dom_base),
                     confidence="medium",
                     detail=(
                         "A message listener reaches a dangerous DOM sink without a "
@@ -297,21 +300,21 @@ def build_chains(findings: Sequence[Finding]) -> List[Chain]:
                     ),
                     tags=("postmessage", "dom"),
                 ),
-                primitives=[postmessage.finding_id, base.finding_id],
+                primitives=[postmessage.finding_id, dom_base.finding_id],
             )
         )
 
     # -- JSONP ---------------------------------------------------------------
-    if jsonp and (strongest_xss or secret):
-        base = strongest_xss or secret
+    jsonp_base = strongest_xss if strongest_xss is not None else secret
+    if jsonp is not None and jsonp_base is not None:
         chains.append(
             Chain(
                 name="XSS chain (JSONP callback -> script inclusion)",
                 finding=_chain_finding(
                     name="XSS chain (JSONP callback -> script inclusion)",
                     subkey="chain-jsonp",
-                    base=base,
-                    primitives=(jsonp, base),
+                    base=jsonp_base,
+                    primitives=(jsonp, jsonp_base),
                     confidence="medium",
                     detail=(
                         "The endpoint wraps data in a caller-controlled callback and "
@@ -321,7 +324,7 @@ def build_chains(findings: Sequence[Finding]) -> List[Chain]:
                     ),
                     tags=("jsonp", "script-inclusion"),
                 ),
-                primitives=[jsonp.finding_id, base.finding_id],
+                primitives=[jsonp.finding_id, jsonp_base.finding_id],
             )
         )
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Tuple
 
 try:
     from xoxss.detection.reflection import score_reflection
@@ -27,9 +27,69 @@ class ReflectionInfo:
     static_dead_zone: bool = False
     inert_reason: str = ""
     encoded_specials: List[str] = field(default_factory=list)
+    #: Delimiter of the JavaScript string that encloses the marker (``"`` /
+    #: ``'`` / `` ``` ``), empty when the marker is not inside a JS string.
+    js_string_quote: str = ""
 
 
 SPECIAL_CHARS = "<>\"'`()=/\\ \t\r\n"
+
+
+def _detailed_context(body: str, index: int, token: str, context: str) -> Tuple[str, str]:
+    """Refine a coarse context with the detector's precise sub-context.
+
+    Returns ``(context, js_string_quote)``.  The HTML-body classification is
+    replaced by the detector's when it is more specific; the JS string
+    delimiter is reported whenever the marker sits inside a quoted string.
+    On any detector failure the coarse context is returned unchanged.
+    """
+    try:
+        from xoxss.detection.context import ContextDetector
+
+        detailed = ContextDetector().detect_context(body, index, token)
+        detailed_name = detailed.context_type.name
+        if context == "html":
+            context = {
+                "HTML_BODY": "html", "HTML_TAG": "html", "MATHML": "html", "SVG_DATA": "html",
+                "ATTR_DOUBLE_QUOTED": "attr_double", "ATTR_SINGLE_QUOTED": "attr_single",
+                "ATTR_UNQUOTED": "attr_unquoted", "JAVASCRIPT_STRING_DOUBLE": "script",
+                "JAVASCRIPT_STRING_SINGLE": "script", "JAVASCRIPT_TEMPLATE": "script",
+                "JAVASCRIPT_CODE": "script", "TEMPLATE_LITERAL": "script",
+                "JAVASCRIPT_COMMENT": "comment", "HTML_COMMENT": "comment",
+                "TEXTAREA": "textarea", "CSS_STRING": "style", "CSS_PROPERTY": "style",
+                "JSON_STRING": "json", "JSON_VALUE": "json", "URL_PATH": "url",
+                "URL_QUERY": "url", "URL_FRAGMENT": "url", "DATA_URI": "url",
+            }.get(detailed_name, context)
+        if detailed_name == "JAVASCRIPT_STRING_DOUBLE":
+            return context, '"'
+        if detailed_name == "JAVASCRIPT_STRING_SINGLE":
+            return context, "'"
+        if detailed_name in ("JAVASCRIPT_TEMPLATE", "TEMPLATE_LITERAL"):
+            return context, "`"
+        return context, ""
+    except Exception:
+        pass
+    # Detector failure fallback: classify the enclosing script region directly
+    # so a detector crash does not silently degrade to any-quote executability.
+    try:
+        from xoxss.detection.context import ContextDetector
+
+        before = body[:index]
+        script_open = before.lower().rfind("<script")
+        if script_open > before.lower().rfind("</script"):
+            tail = before[script_open:]
+            if ">" in tail:
+                tail = tail[tail.rfind(">") + 1 :]
+            fallback_name = ContextDetector._script_context(tail).name
+            quote = {
+                "JAVASCRIPT_STRING_DOUBLE": '"',
+                "JAVASCRIPT_STRING_SINGLE": "'",
+                "JAVASCRIPT_TEMPLATE": "`",
+            }.get(fallback_name, "")
+            return context, quote
+    except Exception:
+        pass
+    return context, ""
 
 
 def analyze_reflection(
@@ -96,24 +156,12 @@ def analyze_reflection(
     in_cdata = low_before.rfind("<![cdata[") > low_before.rfind("]]>")
     in_meta = in_tag and current_tag.startswith("<meta")
 
-    if context == "html":
-        try:
-            from xoxss.detection.context import ContextDetector
-
-            detailed = ContextDetector().detect_context(body, context_index)
-            context = {
-                "HTML_BODY": "html", "HTML_TAG": "html", "MATHML": "html", "SVG_DATA": "html",
-                "ATTR_DOUBLE_QUOTED": "attr_double", "ATTR_SINGLE_QUOTED": "attr_single",
-                "ATTR_UNQUOTED": "attr_unquoted", "JAVASCRIPT_STRING_DOUBLE": "script",
-                "JAVASCRIPT_STRING_SINGLE": "script", "JAVASCRIPT_TEMPLATE": "script",
-                "JAVASCRIPT_CODE": "script", "TEMPLATE_LITERAL": "script",
-                "JAVASCRIPT_COMMENT": "comment", "HTML_COMMENT": "comment",
-                "TEXTAREA": "textarea", "CSS_STRING": "style", "CSS_PROPERTY": "style",
-                "JSON_STRING": "json", "JSON_VALUE": "json", "URL_PATH": "url",
-                "URL_QUERY": "url", "URL_FRAGMENT": "url", "DATA_URI": "url",
-            }.get(detailed.context_type.name, context)
-        except Exception:
-            pass
+    # The delimiter that encloses the marker inside a JavaScript string.  It
+    # decides which surviving quote can actually break out: a ``'`` landing in
+    # a double-quoted string is inert text, not an injection point.
+    js_string_quote = ""
+    if context in ("html", "script"):
+        context, js_string_quote = _detailed_context(body, context_index, token, context)
 
     # Position-aware delimiter survival: compare the sent tail with the
     # received tail after decoding entities, remembering which characters were
@@ -121,7 +169,12 @@ def analyze_reflection(
     try:
         from xoxss.detection.context import analyze_char_survival
 
-        raw_set, encoded_set = analyze_char_survival(body, index, token, sent_payload)
+        # A quote that is backslash-escaped inside a JS/JSON string cannot
+        # terminate that string, so survival must decode those escapes too.
+        string_escape = bool(js_string_quote) or context == "json"
+        raw_set, encoded_set = analyze_char_survival(
+            body, index, token, sent_payload, string_escape=string_escape
+        )
     except Exception:
         raw_set, encoded_set = set(), set()
 
@@ -163,12 +216,23 @@ def analyze_reflection(
         (verbatim or scheme_survived) and (url_scheme or raw_set & set("\"'`<>"))
     )
 
+    # A JavaScript string only breaks out through its own delimiter (or by
+    # terminating the <script> element with a raw "<").  Counting a quote of
+    # the other kind as executable produced high-confidence findings for
+    # values embedded with ``json.dumps``-style escaping.
+    if context == "script":
+        script_exec = survived("'\"`<") if not js_string_quote else (
+            survived("<") or survived(js_string_quote)
+        )
+    else:
+        script_exec = survived("'\"`<")
+
     executable = {
         "html": survived("<"),
         "attr_double": survived('"'),
         "attr_single": survived("'"),
         "attr_unquoted": survived(" >\"'`"),
-        "script": survived("'\"`<"),
+        "script": script_exec,
         "style": survived("<"),
         "comment": comment_breakout and survived("<"),
         "textarea": textarea_breakout and survived("<"),
@@ -194,6 +258,7 @@ def analyze_reflection(
     info.raw_specials = raw
     info.encoded_specials = sorted(encoded_set)
     info.inert_reason = inert_reason
+    info.js_string_quote = js_string_quote
     info.snippet = re.sub(r"\s+", " ", body[max(0, index - 90): index + len(token) + 90])
     info.efficiency, info.distortion = score_reflection(sent_payload, body, token)
     info.detail = (
@@ -201,6 +266,7 @@ def analyze_reflection(
         f"encoded={''.join(info.encoded_specials) or 'none'}, "
         f"verbatim={'yes' if verbatim else 'no'}, executable={'yes' if info.executable else 'no'}, "
         f"efficiency={info.efficiency:.1f}%"
+        + (f", js_quote={js_string_quote}" if js_string_quote else "")
         + (f", inert={inert_reason}" if inert_reason else "")
     )
     return info

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import xoxss
+from xoxss.core.diagnostics import Diagnostics
 from xoxss.core.finding import Finding, ScanStats
 from xoxss.reports.common import VERSION
 from xoxss.reports.html import write_html_report
@@ -53,6 +54,7 @@ class StubScanner:
 
     def __init__(self) -> None:
         self.target = "https://example.com/?q=<x>"
+        self.diagnostics = Diagnostics()
         self.args = SimpleNamespace(
             no_browser=False,
             crawl=True,

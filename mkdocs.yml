@@ -1,0 +1,70 @@
+site_name: XOXSS
+site_description: Advanced, context-aware, persistent XSS scanner for authorized security testing
+repo_url: https://github.com/gl1tch0x1/xoxss
+repo_name: gl1tch0x1/xoxss
+edit_uri: edit/main/docs/
+
+nav:
+  - Home: index.md
+  - Architecture: ARCHITECTURE.md
+  - XSS research:
+      - Overview: xss-research/index.md
+      - 01 Source intelligence: xss-research/01-source-intelligence.md
+      - 02 Taxonomy and attack surface: xss-research/02-taxonomy-and-attack-surface.md
+      - 03 Reconnaissance: xss-research/03-reconnaissance.md
+      - 04 Parameter discovery: xss-research/04-parameter-discovery.md
+      - 05 Reflection and context: xss-research/05-reflection-and-context.md
+      - 06 Advanced testing: xss-research/06-advanced-testing.md
+      - 07 DOM XSS: xss-research/07-dom-xss.md
+      - 08 Blind and second-order: xss-research/08-blind-and-second-order.md
+      - 09 Low-noise automation: xss-research/09-low-noise-automation.md
+      - 10 Validation and false positives: xss-research/10-validation-and-false-positives.md
+      - 11 Reporting: xss-research/11-reporting.md
+      - 12 R&D roadmap and references: xss-research/12-rd-roadmap-and-references.md
+  - XSS system design:
+      - Overview: xss-system/index.md
+      - 01 Architecture: xss-system/01-architecture.md
+      - 02 Module contracts: xss-system/02-module-contracts.md
+      - 03 Data schemas: xss-system/03-data-schemas.md
+      - 04 Finding state machine: xss-system/04-finding-state-machine.md
+      - 05 Testing pipeline: xss-system/05-testing-pipeline.md
+      - 06 False-positive strategy: xss-system/06-false-positive-strategy.md
+      - 07 Request optimization: xss-system/07-request-optimization.md
+      - 08 Browser verification: xss-system/08-browser-verification.md
+      - 09 Evidence and reporting: xss-system/09-evidence-and-reporting.md
+      - 10 Implementation roadmap: xss-system/10-implementation-roadmap.md
+      - 11 Scanner test strategy: xss-system/11-scanner-test-strategy.md
+      - 12 Security and reliability: xss-system/12-security-and-reliability.md
+  - API reference: api.md
+  - Stage 3.3.4 engineering report: stage-3.3.4-engineering-report.md
+  - Contributing: CONTRIBUTING.md
+  - Security: SECURITY.md
+  - Changelog: CHANGELOG.md
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          options:
+            show_source: false
+            show_root_heading: true
+            members_order: source

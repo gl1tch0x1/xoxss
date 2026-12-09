@@ -7,7 +7,7 @@ Detects and exploits HTTP parameter pollution vulnerabilities:
 - Backend parameter merging vulnerabilities
 """
 
-from typing import Dict, List, Set
+from typing import ClassVar, Dict, List, Set
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -30,7 +30,7 @@ class HPPDetector:
     """
 
     # HPP pollution types
-    POLLUTION_TYPES = {
+    POLLUTION_TYPES: ClassVar = {
     # ==============================================================
     # 1. Classic Query-String HPP
     # ==============================================================
@@ -247,7 +247,7 @@ class HPPDetector:
 
 
     # Common parameter names that are often vulnerable to HPP
-    VULNERABLE_PARAMS = [
+    VULNERABLE_PARAMS: ClassVar = [
         # ==============================================================
     # 1. Open Redirect & SSRF (parameter precedence abuse)
     # ==============================================================
@@ -323,7 +323,7 @@ class HPPDetector:
     ]
 
     # XSS payloads for HPP testing
-    XSS_PAYLOADS = [
+    XSS_PAYLOADS: ClassVar = [
         # ==============================================================
     # 1. Baseline & Single-Payload Vectors
     # ==============================================================

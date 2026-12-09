@@ -660,6 +660,51 @@ def build_parser(
     network.add_argument("--timeout", type=float, default=20.0, help="request/browser timeout in seconds")
     network.add_argument("--retries", type=int, default=2, help="retries per request (default: 2)")
     network.add_argument("--rate-limit", type=float, default=0.0, help="requests per second (0 = unlimited)")
+    network.add_argument("--max-requests", type=int, default=0, help="maximum HTTP requests for the scan (0 = unlimited)")
+    network.add_argument(
+        "--max-requests-per-host", type=int, default=0,
+        help="maximum HTTP requests per host (0 = unlimited)",
+    )
+    network.add_argument(
+        "--max-requests-per-point", type=int, default=0,
+        help="maximum HTTP requests per injection point (0 = unlimited)",
+    )
+    network.add_argument(
+        "--reserve-for-confirmation", type=int, default=0,
+        help="requests held back from discovery for confirmation checks (0 = none)",
+    )
+    network.add_argument(
+        "--max-browser-seconds", type=float, default=0.0, help="maximum browser verification seconds (0 = unlimited)"
+    )
+    network.add_argument("--max-wall-seconds", type=float, default=0.0, help="maximum wall-clock seconds for the scan (0 = unlimited)")
+    network.add_argument("--max-oob-polls", type=int, default=0, help="maximum OOB poll requests (0 = unlimited)")
+    network.add_argument(
+        "--no-planner",
+        dest="no_planner",
+        action="store_true",
+        default=False,
+        help="disable planner-driven scheduling/deferral (legacy investigation path; for A/B comparison)",
+    )
+    network.add_argument(
+        "--max-investigations-per-endpoint", type=int, default=0,
+        metavar="N",
+        help="maximum candidates investigated per endpoint (0 = unlimited)",
+    )
+    network.add_argument(
+        "--max-investigations-per-parameter", type=int, default=0,
+        metavar="N",
+        help="maximum candidates investigated per parameter name (0 = unlimited)",
+    )
+    network.add_argument(
+        "--max-consecutive-per-endpoint", type=int, default=0,
+        metavar="N",
+        help="rotate away from an endpoint after N consecutive investigations (0 = no rotation)",
+    )
+    network.add_argument(
+        "--baseline-max-age", type=float, default=0.0,
+        metavar="SECONDS",
+        help="invalidate a reused baseline older than this many seconds (0 = no age limit)",
+    )
     network.add_argument("--proxy", help="HTTP(S) proxy, e.g. http://127.0.0.1:8080")
     network.add_argument("--insecure", action="store_true", help="ignore TLS certificate errors")
     network.add_argument(
@@ -673,6 +718,34 @@ def build_parser(
     network.add_argument(
         "--max-response-bytes", type=int, default=5 * 1024 * 1024,
         metavar="N", help="maximum response body bytes analyzed (default: 5242880)",
+    )
+    network.add_argument(
+        "--cache-url",
+        default=os.environ.get("XOXSS_CACHE_URL", ""),
+        metavar="URL",
+        help=(
+            "shared response cache, e.g. redis://127.0.0.1:6379/0 "
+            "(default: $XOXSS_CACHE_URL, otherwise process-local only)"
+        ),
+    )
+    network.add_argument(
+        "--cache-ttl", type=float, default=60.0, metavar="SECONDS",
+        help="TTL for cached responses (default: 60)",
+    )
+    network.add_argument(
+        "--cache-size", type=int, default=512, metavar="N",
+        help="maximum entries kept in the process-local cache (default: 512)",
+    )
+    network.add_argument(
+        "--profile-run",
+        action="store_true",
+        help="profile the run with cProfile and print the hottest functions",
+    )
+    network.add_argument(
+        "--profile-out",
+        default="xoxss-profile.prof",
+        metavar="FILE",
+        help="where to write --profile-run stats (default: xoxss-profile.prof)",
     )
     network.add_argument("--headers", nargs="+", help="extra headers: 'Name: Value'")
     network.add_argument(

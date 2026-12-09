@@ -23,7 +23,7 @@ from xoxss.core.compliance import (
 from xoxss.reports.common import VERSION
 
 # SARIF severity mapping.  "note" still surfaces in GitHub code scanning.
-SARIF_LEVELS = {
+SARIF_LEVELS: dict[str, str] = {
     "confirmed": "error",
     "high": "error",
     "medium": "warning",

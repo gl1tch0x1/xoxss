@@ -3,7 +3,7 @@ Trusted Types analysis module.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
@@ -42,7 +42,7 @@ class TrustedTypesAnalyzer:
     """
 
     # Sink functions that require trusted types
-    TRUSTED_SINKS = [
+    TRUSTED_SINKS: ClassVar = [
         'innerHTML',
         'outerHTML',
         'insertAdjacentHTML',
@@ -52,7 +52,7 @@ class TrustedTypesAnalyzer:
     ]
 
     # Patterns that bypass Trusted Types
-    BYPASS_PATTERNS = [
+    BYPASS_PATTERNS: ClassVar = [
         r'innerHTML\s*=\s*TrustPolicy\.createHTML',
         r'outerHTML\s*=\s*TrustPolicy\.createHTML',
         r'insertAdjacentHTML\s*\(\s*["\']?\w+["\']?\s*,\s*TrustPolicy\.createHTML',

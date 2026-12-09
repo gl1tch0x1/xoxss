@@ -32,8 +32,8 @@ UNVERIFIED = "UNVERIFIED"
 FALSE_POSITIVE = "FALSE_POSITIVE"
 NEEDS_MANUAL_TEST = "NEEDS_MANUAL_TEST"
 
-CONFIDENCE_LEVELS = ("confirmed", "high", "medium", "low")
-CONFIDENCE_RANK = {level: len(CONFIDENCE_LEVELS) - index for index, level in enumerate(CONFIDENCE_LEVELS)}
+CONFIDENCE_LEVELS: tuple[str, ...] = ("confirmed", "high", "medium", "low")
+CONFIDENCE_RANK: dict[str, int] = {level: len(CONFIDENCE_LEVELS) - index for index, level in enumerate(CONFIDENCE_LEVELS)}
 
 
 def reflection_confidence(
@@ -130,6 +130,10 @@ class Finding:
     triaged_at: str = ""
     notes: str = ""
     timestamp: str = field(default_factory=now_iso)
+    # Evidence model (additive; keeps legacy confidence/status compatible)
+    evidence_state: str = ""   # hypothesis/reflected/context_viable/execution_observed/confirmed/...
+    evidence_level: int = -1   # 0-4; -1 means derive from confidence
+    root_cause_key: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.request, dict):
@@ -144,6 +148,32 @@ class Finding:
             self.finding_id = make_finding_id(self.key())
         if not self.poc_curl:
             self.poc_curl = finding_curl(self)
+        if not self.root_cause_key:
+            self.root_cause_key = self.dedupe_key()
+        if self.evidence_level < 0:
+            self.evidence_level = self._default_evidence_level()
+        if not self.evidence_state:
+            self.evidence_state = self._default_evidence_state()
+
+    def _default_evidence_level(self) -> int:
+        conf = str(self.confidence or "low").lower()
+        if conf == "confirmed":
+            return 3
+        if conf == "high":
+            return 2
+        if conf == "medium":
+            return 2 if "context" in str(self.context or "").lower() else 1
+        return 1 if self.evidence or self.payload else 0
+
+    def _default_evidence_state(self) -> str:
+        conf = str(self.confidence or "low").lower()
+        if conf == "confirmed":
+            return "confirmed"
+        if conf == "high":
+            return "context_viable"
+        if conf == "medium":
+            return "reflected"
+        return "hypothesis"
 
     def key(self) -> str:
         family = self.kind.split(" (")[0]
@@ -304,6 +334,10 @@ class ScanStats:
     false_positives: int = 0
     rejected_candidates: int = 0
     needs_manual_test: int = 0
+    # Detector code that raised and was skipped.  A non-zero value means the
+    # run's coverage is incomplete regardless of how few findings it produced.
+    analyzer_errors: int = 0
+    analyzer_failure_kinds: Dict[str, int] = field(default_factory=dict)
     rejections: Dict[str, int] = field(default_factory=dict)
     started: float = field(default_factory=time.time)
 

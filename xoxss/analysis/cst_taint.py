@@ -69,14 +69,14 @@ _SANITIZERS: List[Tuple[str, re.Pattern]] = [
     ("trustedTypes", re.compile(r"^TrustedTypes")),
 ]
 
-_HTML_ASSIGN = {
+_HTML_ASSIGN: dict[str, str] = {
     "innerHTML": "innerHTML",
     "outerHTML": "outerHTML",
     "srcdoc": "srcdoc",
     "dangerouslySetInnerHTML": "dangerouslySetInnerHTML",
     "v-html": "v-html",
 }
-_CALL_SINKS = {
+_CALL_SINKS: dict[str, tuple[str, str, int]] = {
     "document.write": ("document.write", "html", 0),
     "document.writeln": ("document.write", "html", 0),
     "eval": ("eval", "js", 0),
@@ -159,7 +159,7 @@ class _Scope:
 def _text(node: Any) -> str:
     try:
         return re.sub(r"\s+", "", node.text.decode("utf-8", "replace"))
-    except Exception:
+    except (AttributeError, TypeError, UnicodeError, ValueError):
         return ""
 
 
@@ -340,36 +340,25 @@ class _CstAnalyzer:
                 return _Taint(source, _line(node))
 
         if node_type == "identifier":
-            binding = scope.resolve(node.text.decode("utf-8", "replace"))
-            taint = self._binding_taint(binding, overlay)
-            if taint is not None:
-                return taint
-            return None
+            return self._eval_identifier(node, scope, overlay)
 
         if node_type in ("string", "number", "true", "false", "null", "undefined", "regex"):
             return None
 
         if node_type == "template_string":
-            for child in node.named_children:
-                taint = self._eval(child, self._scope_of(child, scope), overlay, depth + 1)
-                if taint:
-                    return taint
-            return None
+            return self._eval_children(node, scope, overlay, depth)
 
         if node_type in ("binary_expression", "ternary_expression", "conditional_expression"):
-            for field in ("left", "right", "consequent", "alternative"):
-                child = node.child_by_field_name(field)
-                taint = self._eval(child, self._scope_of(child, scope) if child else scope, overlay, depth + 1)
-                if taint:
-                    return taint
-            return None
+            return self._eval_fields(
+                node,
+                ("left", "right", "consequent", "alternative"),
+                scope,
+                overlay,
+                depth,
+            )
 
         if node_type in ("parenthesized_expression", "unary_expression", "await_expression", "spread_element"):
-            for child in node.named_children:
-                taint = self._eval(child, self._scope_of(child, scope), overlay, depth + 1)
-                if taint:
-                    return taint
-            return None
+            return self._eval_children(node, scope, overlay, depth)
 
         if node_type == "sequence_expression":
             last = node.named_children[-1] if node.named_children else None
@@ -400,18 +389,54 @@ class _CstAnalyzer:
             return self._first_argument_taint(arguments, scope, overlay, depth)
 
         if node_type in ("array", "object", "arguments"):
-            for child in node.named_children:
-                value = child
-                if child.type == "pair":
-                    value = child.child_by_field_name("value") or child
-                taint = self._eval(value, self._scope_of(value, scope), overlay, depth + 1)
-                if taint:
-                    return taint
-            return None
+            return self._eval_container(node, scope, overlay, depth)
 
         # Generic fallback: inspect direct children.
         for child in node.named_children:
             taint = self._eval(child, self._scope_of(child, scope), overlay, depth + 1)
+            if taint:
+                return taint
+        return None
+
+    def _eval_identifier(
+        self, node: Any, scope: _Scope, overlay: Dict[_Binding, _Taint]
+    ) -> Optional[_Taint]:
+        binding = scope.resolve(node.text.decode("utf-8", "replace"))
+        return self._binding_taint(binding, overlay)
+
+    def _eval_children(
+        self, node: Any, scope: _Scope, overlay: Dict[_Binding, _Taint], depth: int
+    ) -> Optional[_Taint]:
+        for child in node.named_children:
+            taint = self._eval(child, self._scope_of(child, scope), overlay, depth + 1)
+            if taint:
+                return taint
+        return None
+
+    def _eval_fields(
+        self,
+        node: Any,
+        fields: Tuple[str, ...],
+        scope: _Scope,
+        overlay: Dict[_Binding, _Taint],
+        depth: int,
+    ) -> Optional[_Taint]:
+        for field in fields:
+            child = node.child_by_field_name(field)
+            child_scope = self._scope_of(child, scope) if child else scope
+            taint = self._eval(child, child_scope, overlay, depth + 1)
+            if taint:
+                return taint
+        return None
+
+    def _eval_container(
+        self, node: Any, scope: _Scope, overlay: Dict[_Binding, _Taint], depth: int
+    ) -> Optional[_Taint]:
+        for child in node.named_children:
+            value = child
+            if child.type == "pair":
+                value = child.child_by_field_name("value") or child
+            taint = self._eval(value, self._scope_of(value, scope), overlay, depth + 1)
             if taint:
                 return taint
         return None
@@ -564,25 +589,31 @@ class _CstAnalyzer:
             self.flows.append(flow)
 
     # -- analysis pass --------------------------------------------------------------
+    def _analyze_declarator(
+        self, node: Any, scope: _Scope, overlay: Dict[_Binding, _Taint]
+    ) -> None:
+        name_node = node.child_by_field_name("name")
+        value = node.child_by_field_name("value")
+        if value is None:
+            return
+        taint = self._eval(value, self._scope_of(value, scope), overlay)
+        if taint is not None:
+            taint.path = list(taint.path)
+            for name in _pattern_names(name_node):
+                binding = scope.resolve(name)
+                if binding is not None:
+                    binding.taint = taint
+                    if not taint.path:
+                        taint.path = [name]
+        self.analyze(value, scope, overlay)
+
     def analyze(self, node: Any, scope: _Scope, overlay: Optional[Dict[_Binding, _Taint]] = None) -> None:
         overlay = overlay or {}
         scope = self._scope_of(node, scope)
         node_type = node.type
 
         if node_type == "variable_declarator":
-            name_node = node.child_by_field_name("name")
-            value = node.child_by_field_name("value")
-            if value is not None:
-                taint = self._eval(value, self._scope_of(value, scope), overlay)
-                if taint is not None:
-                    taint.path = list(taint.path)
-                    for name in _pattern_names(name_node):
-                        binding = scope.resolve(name)
-                        if binding is not None:
-                            binding.taint = taint
-                            if not taint.path:
-                                taint.path = [name]
-            self.analyze(value, scope, overlay) if value is not None else None
+            self._analyze_declarator(node, scope, overlay)
             return
 
         if node_type in ("assignment_expression", "augmented_assignment_expression"):

@@ -9,7 +9,7 @@
 **Advanced, persistent, context-aware XSS scanner for authorized security testing.**
 
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#requirements)
-![Version](https://img.shields.io/badge/version-2.0.1-informational.svg)
+![Version](https://img.shields.io/badge/version-2.1.1-informational.svg)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](docs/SECURITY.md)
 [![Contributing](https://img.shields.io/badge/contributions-welcome-brightgreen.svg)](docs/CONTRIBUTING.md)
@@ -228,6 +228,28 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   (OWASP/PCI DSS/HIPAA) and team-collaboration reports.
 - Scan summary reports the real payload budget — payloads tested versus the
   total available pool — so coverage is never ambiguous.
+- **Planner-authoritative scheduling:** a candidate scheduler (`scan/differential.py`)
+  orders and admits every investigation — explainable priority ordering, duplicate
+  suppression, per-endpoint/per-parameter investigation caps, anti-starvation rotation,
+  and deferrals that survive resume (transient deferrals re-queue; cap deferrals keep
+  their counters). `--no-planner` selects the legacy investigate-everything path for
+  honest A/B comparisons; the planner trades only scheduling, never confidence.
+- **Context-aware test plans:** the observed reflection context selects the smallest
+  justified test set (char matrix, polyglot, dangling, DOM insertion, URL scheme,
+  script execution…) and records *why* each stage ran. Inert reflections (JSON,
+  comments, escaped output) get no payload corpus and no browser check. Plans are
+  emitted in the JSON `planner.test_plans` block and summarised in HTML/Markdown reports.
+- **Hard scan budgets:** global, per-host and per-point request caps, a confirmation
+  reserve held back from discovery, browser-seconds leases charged by measured
+  monotonic time (released on timeout/crash/cancel), OOB poll caps, and a scan-wide
+  wall-clock deadline that bounds WAF detection, URL preparation and scanning alike.
+  Interrupted runs record an explicit outcome (`completed`, `deadline_exceeded`,
+  `budget_exhausted`, `cancelled`) and keep partial evidence for resume.
+- **Baseline lifecycle:** differential baselines are keyed on hashed identity
+  fingerprints (method/URL/parameter/auth/session/headers/content-type/body shape —
+  never plaintext secrets), expire by age (`--baseline-max-age`), invalidate on
+  identity change, and are auto-captured for GET only — state-changing requests are
+  never replayed, so their comparisons stay inconclusive by design.
 - Optional browser screenshots for confirmed findings; preflight diagnostics with
   `--doctor`.
 
@@ -263,7 +285,11 @@ flowchart TD
    skipped.
 2. **Injection points.** Query parameters, GET/POST form fields, query-bearing links,
    OpenAPI parameters and fuzzed parameter names all become `InjectionPoint` objects
-   with a method, parameter, page URL and optional JSON body.
+   with a method, parameter, page URL and optional JSON body. The candidate scheduler
+   then orders them by explainable priority, suppresses duplicates, and admits,
+   defers or rotates them under the configured investigation caps and scan budgets
+   (`--no-planner` bypasses scheduling for A/B comparison); each admitted point gets a
+   context-aware test plan before any payload is sent.
 3. **Probe.** A unique token plus special characters is sent. The response is aligned
    with the sent payload to determine the context and whether `<`, `>`, quotes, `=` and
    parentheses survived. Optional `--mutation-probes` measures bounded normalization
@@ -329,6 +355,8 @@ browser is available.
 ## Installation
 
 Release packages (source distributions and wheels) are built from version tags. See [CHANGELOG.md](CHANGELOG.md) for release notes and [docs/RELEASING.md](docs/RELEASING.md) for the release workflow.
+
+The full documentation set lives in [`docs/`](docs/): the [architecture guide](docs/ARCHITECTURE.md) with component maps and flow diagrams, and the generated [API reference](docs/api.md).
 
 ### 1. Automated Setup (Recommended)
 
@@ -645,6 +673,17 @@ bypasses from the checkpoint.
 | `--http2` | Multiplex requests over HTTP/2 through the optional `curl_cffi` transport; degrades to aiohttp HTTP/1.1 when unavailable. |
 | `--impersonate PROFILE` | Emulate a browser TLS/JA3/JA4 fingerprint (for example `chrome124`, `firefox133`); implies the curl transport. |
 | `--max-response-bytes N` | Maximum response body size analyzed (default `5242880`). |
+| `--max-requests N` | Global HTTP request budget for the scan; `0` is unlimited. |
+| `--max-requests-per-host N` / `--max-requests-per-point N` | Per-host / per-injection-point request caps; `0` is unlimited. |
+| `--reserve-for-confirmation N` | Requests held back from discovery so confirmation checks always have budget; `0` is none. |
+| `--max-browser-seconds S` / `--max-wall-seconds S` | Browser-verification lease budget / scan-wide monotonic wall-clock deadline; `0` is unlimited. On expiry the scan stops mid-request, records `deadline_exceeded`, and preserves partial evidence. |
+| `--max-oob-polls N` | Maximum out-of-band poll requests; `0` is unlimited. |
+| `--no-planner` | Disable planner-driven scheduling/deferral (legacy investigate-everything path; for A/B comparison against the same fixtures and budgets). |
+| `--max-investigations-per-endpoint N` / `--max-investigations-per-parameter N` | Planner caps on candidates investigated per endpoint / parameter name; excess candidates are deferred (persisted, resumable), not dropped. `0` is unlimited. |
+| `--max-consecutive-per-endpoint N` | Rotate away from an endpoint after N consecutive investigations while other endpoints still have queued work (anti-starvation); `0` disables rotation. |
+| `--baseline-max-age SECONDS` | Invalidate a reused differential baseline older than this; `0` is no age limit. |
+| `--cache-url URL` / `--cache-ttl S` / `--cache-size N` | Shared response cache via Redis (`redis://host:6379/0`) or process-local only; defaults from `$XOXSS_CACHE_URL`, 60s TTL, 512 entries. |
+| `--profile-run` / `--profile-out FILE` | Profile a run with cProfile and write stats to `FILE` (default `xoxss-profile.prof`); prints the top functions. |
 | `--headers "Name: Value"` / `--cookies "a=b; c=d"` | Extra headers and cookies for HTTP probes. `--cookies` also accepts a JSON, Playwright storage-state, Netscape `cookies.txt`, or `name=value` file path. |
 | `--cookie-file PATH` | Explicit cookie file in any of the formats above. |
 | `--auth-state PATH` | Playwright storage-state JSON for browser discovery/verification and scoped HTTP cookies. |
@@ -924,9 +963,9 @@ Each requested format is written as:
 
 | Format | Ext | Contents |
 |---|---|---|
-| JSON | `.json` | Full payload: stats, recon, OOB, analyzer results, findings. Each finding includes `finding_id`, triage fields (`status`, `assigned_to`, `triaged_at`, `notes`), the redacted `request`, `response_status`/`response_excerpt`, `sink`/`dom_path`, `oob` callback detail, `poc_url` and a copy-paste `poc_curl`. |
-| Markdown | `.md` | Human-readable summary, tables with finding IDs, per-finding request/response evidence, sink, OOB callbacks and a `curl` PoC block. |
-| HTML | `.html` | Self-contained dark-theme report with cards, tables, a PoC column, full request/response evidence and click-to-expand screenshot evidence. |
+| JSON | `.json` | Full payload: stats, recon, OOB, analyzer results, findings. Each finding includes `finding_id`, triage fields (`status`, `assigned_to`, `triaged_at`, `notes`), the redacted `request`, `response_status`/`response_excerpt`, `sink`/`dom_path`, `oob` callback detail, `poc_url` and a copy-paste `poc_curl`. A top-level `planner` block records `enabled`, the scan `outcome`, scheduler stats (candidates, investigations, deferred reasons, duplicates) and the context-aware `test_plans` with their reasons. |
+| Markdown | `.md` | Human-readable summary, tables with finding IDs, per-finding request/response evidence, sink, OOB callbacks and a `curl` PoC block, plus a Planner section (outcome, deferred reasons, duplicates suppressed). |
+| HTML | `.html` | Self-contained dark-theme report with cards (including planner outcome and deferred candidates), tables, a PoC column, full request/response evidence and click-to-expand screenshot evidence. |
 | SARIF | `.sarif` | SARIF v2.1.0 for code-scanning platforms. Rules derive from findings (`xoxss/reflected-xss`, …); `confirmed`/`high` → `error`, `medium` → `warning`, `low` → `note`. Rules and results carry CWE ids (`external/cwe/cwe-79` tags), secondary CWEs, a CVSS v3.1 vector/base score/severity, OWASP mapping and a stable dedupe fingerprint alongside `findingId`, `request`, `sink`, `pocUrl`, `pocCurl` and `oob` properties. |
 | Compliance | `.compliance.json` | Audit-evidence mapping of every finding to OWASP Top 10 2021, PCI DSS 4.0 and HIPAA Security Rule controls, with per-control counts and CWE/CVSS per finding. |
 | Collaboration | `.collab.json` | Deduplicated triage bundle: findings grouped by dedupe key with stable IDs, occurrence counts, best-confidence rollup, evidence excerpts and `status`/`assignedTo`/`notes` fields for team workflows. |
@@ -1343,22 +1382,39 @@ corpus at 5,000 payloads.
 
 ### Coverage benchmark
 
-`benchmarks/` contains a local-only fixture and a machine-readable corpus covering
-reflected HTML/attribute/script contexts, DOM sources (query, hash, storage,
-`window.name`, `postMessage`), stored XSS, authenticated routes, and negative
-controls (escaped reflection, `textContent`-only DOM, static tokens, JSON echo).
-Run it from a clean checkout:
+`benchmarks/` contains a local-only fixture and a 33-case machine-readable corpus
+covering reflected HTML/attribute/script/URL/SVG contexts, DOM sources (query, hash,
+storage, `window.name`, `postMessage`), API→DOM, delayed and framework rendering,
+stored XSS, authenticated routes, a self-linking duplicate-discovery endpoint and a
+per-case-capped multi-parameter endpoint, plus 13 negative controls (HTML-escaped,
+comment/textarea-inert, JSON-escaped JS string, safe `textContent` sink, sanitized
+DOM, volatile-timestamp/random-id/personalized template noise, inert JSON echo,
+static tokens). Every case has a ground-truth entry in `benchmarks/ground_truth.json`
+(expected outcome, vulnerable/not-vulnerable classification, rationale); the runner
+validates the manifest against the corpus before running and refuses to start on a
+mismatch. Run it from a clean checkout:
 
 ```bash
 python benchmarks/run_benchmark.py                       # Playwright + HTTP cases
 python benchmarks/run_benchmark.py --quick               # HTTP-only cases
 python benchmarks/run_benchmark.py --only dom-location-hash --browser playwright
+
+# Planner A/B on identical fixtures/budgets (only scheduling differs)
+python benchmarks/run_benchmark.py --no-planner
+python benchmarks/run_benchmark.py --only capped-multi-param --max-investigations-per-endpoint 1
+
+# Genuine historical baseline: the committed build at a git ref, extracted
+# read-only via git archive (no checkout/reset of the working tree)
+python benchmarks/run_benchmark.py --legacy-ref HEAD
 ```
 
 The runner starts its own loopback fixture on a free port (or use `--base-url`),
 invokes the real CLI per case, reads the JSON report, and passes only when the
-strongest evidence grade matches the case expectation. `--json-out PATH` writes the
-machine-readable result table. Use `--browser none` for HTTP-only retrieval.
+strongest evidence grade matches the case expectation. Per case it also records
+planner metrics (candidates investigated/deferred with reasons, duplicates,
+requests per candidate). `--json-out PATH` writes the machine-readable result
+table. Use `--browser none` for HTTP-only retrieval, and budget flags such as
+`--max-requests-per-point` pass through to both planner modes unchanged.
 Never point it at a system you are not authorized to test.
 
 ## Troubleshooting

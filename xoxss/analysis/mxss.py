@@ -3,7 +3,7 @@ Mutation XSS (mXSS) detection module.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
@@ -35,7 +35,7 @@ class MXSSDetector:
     """
 
     # Known vulnerable sanitizer versions
-    VULNERABLE_VERSIONS = {
+    VULNERABLE_VERSIONS: ClassVar = {
         SanitizerType.DOMPURIFY: [
             '0.6.0', '0.7.0', '0.8.0', '0.9.0',
             '1.0.0', '1.0.1', '1.0.2',
@@ -70,7 +70,7 @@ class MXSSDetector:
     }
 
     # CVE IDs for known vulnerabilities
-    CVE_MAPPING = {
+    CVE_MAPPING: ClassVar = {
         SanitizerType.DOMPURIFY: {
             '2.0.17': 'CVE-2020-7660',
             '2.0.14': 'CVE-2019-16770',
@@ -88,7 +88,7 @@ class MXSSDetector:
     }
 
     # Sanitizer detection patterns
-    SANITIZER_PATTERNS = {
+    SANITIZER_PATTERNS: ClassVar = {
         SanitizerType.DOMPURIFY: re.compile(r'DOMPurify[.\s]+version\s*[:=]?\s*["\']?([\d.]+)', re.I),
         SanitizerType.SANITIZE_HTML: re.compile(r'sanitize-html[.\s]+version\s*[:=]?\s*["\']?([\d.]+)', re.I),
         SanitizerType.JS_XSS: re.compile(r'js-xss[.\s]+version\s*[:=]?\s*["\']?([\d.]+)', re.I),
@@ -96,7 +96,7 @@ class MXSSDetector:
     }
 
     # mXSS vulnerability patterns
-    MXSS_PATTERNS = [
+    MXSS_PATTERNS: ClassVar = [
         r'innerHTML',
         r'outerHTML',
         r'insertAdjacentHTML',
@@ -111,7 +111,7 @@ class MXSSDetector:
     ]
 
     # Contexts where mXSS can occur
-    MXSS_CONTEXTS = [
+    MXSS_CONTEXTS: ClassVar = [
         'svg',
         'math',
         'template',
@@ -124,7 +124,7 @@ class MXSSDetector:
     ]
 
     # Advanced mXSS mutation patterns
-    MUTATION_PATTERNS = [
+    MUTATION_PATTERNS: ClassVar = [
         # HTML5 formaction mutation
         r'<form[^>]*><button[^>]*formaction\s*=',
         r'<input[^>]*formaction\s*=',

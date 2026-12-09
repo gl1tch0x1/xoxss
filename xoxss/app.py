@@ -311,7 +311,7 @@ def _run_param_audit_mode(args: argparse.Namespace, console: Console) -> int:
 def _run_mass_mode(args: argparse.Namespace, console: Console) -> int:
     if args.blind:
         console.warn("--blind is ignored in mass mode (HTTP-only sweep)")
-    console.info("Mass mode: stateless HTTP sweep (no crawl, browser or reports)", important=False)
+    console.debug("Mass mode: stateless HTTP sweep (no crawl, browser or reports)")
     install_uvloop()
     code = 0
     try:
@@ -451,6 +451,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # operator pinned it with --headless or --show-browser.
     resolve_headless(args, explicit_flags)
 
+    if getattr(args, "profile_run", False):
+        return _run_with_profile(args, console)
+
+    return _dispatch(args, console)
+
+
+def _dispatch(args: argparse.Namespace, console: Console) -> int:
+    """Run the selected mode after all argument validation has completed."""
     if getattr(args, "replay", None):
         return _run_replay_mode(args, console)
 
@@ -479,6 +487,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         console.warn("--jsonl is only written in --mass mode; full scans use --report json")
 
     return _run_full_scan(args, console)
+
+
+def _run_with_profile(args: argparse.Namespace, console: Console) -> int:
+    """Run the selected mode under cProfile and report the hottest functions."""
+    import cProfile
+    import pstats
+
+    destination = str(getattr(args, "profile_out", "") or "xoxss-profile.prof")
+    profiler = cProfile.Profile()
+    try:
+        code = profiler.runcall(_dispatch, args, console)
+    finally:
+        try:
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            profiler.dump_stats(destination)
+            console.info(f"Profile written to {destination}", important=False)
+            stats = pstats.Stats(profiler)
+            stats.sort_stats("cumulative").print_stats(10)
+        except Exception as exc:  # profiling must never mask the scan result
+            console.warn(f"Could not write the profile to {destination}: {exc}")
+    return code
 
 
 __all__ = ["main"]

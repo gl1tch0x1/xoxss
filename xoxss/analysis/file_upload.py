@@ -3,7 +3,7 @@ File upload XSS detection module.
 """
 
 import re
-from typing import Dict, List
+from typing import ClassVar, Dict, List
 from dataclasses import dataclass
 from enum import Enum
 
@@ -33,7 +33,7 @@ class FileUploadAnalyzer:
     """
 
     # XSS file types
-    XSS_FILE_TYPES = [
+    XSS_FILE_TYPES: ClassVar = [
         'text/html',
         'application/html',
         'image/svg+xml',
@@ -43,7 +43,7 @@ class FileUploadAnalyzer:
     ]
 
     # XSS file extensions
-    XSS_EXTENSIONS = [
+    XSS_EXTENSIONS: ClassVar = [
         '.html',
         '.htm',
         '.svg',
@@ -55,14 +55,14 @@ class FileUploadAnalyzer:
     ]
 
     # Polyglot file extensions
-    POLYGLOT_EXTENSIONS = [
+    POLYGLOT_EXTENSIONS: ClassVar = [
         '.svg.html',
         '.html.svg',
         '.php.svg',
     ]
 
     # XSS payloads for file uploads
-    FILE_UPLOAD_PAYLOADS = [
+    FILE_UPLOAD_PAYLOADS: ClassVar = [
         '<script>alert(1)</script>',
         '<svg/onload=alert(1)>',
         '<img src=x onerror=alert(1)>',

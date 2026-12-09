@@ -154,6 +154,54 @@ def _body_from_request_body(document: Dict[str, Any], request_body: Dict[str, An
     return "", {}, []
 
 
+def _parameters_from_raw(
+    document: Dict[str, Any], raw: Any
+) -> List[APIParameter]:
+    """Convert one OpenAPI parameter (or resolved ``$ref``) to templates."""
+    if not isinstance(raw, dict):
+        return []
+    if "$ref" in raw:
+        raw = _resolve_ref(document, str(raw["$ref"]))
+        if not isinstance(raw, dict):
+            return []
+    name = str(raw.get("name") or "").strip()
+    location = str(raw.get("in") or "query")
+    if not name:
+        return []
+    schema = raw.get("schema") or {}
+    if isinstance(schema, dict) and "$ref" in schema:
+        schema = _resolve_ref(document, str(schema["$ref"]))
+    # Swagger 2 describes non-body parameters inline (type/default on the
+    # parameter itself) instead of under a ``schema`` object.
+    if not schema and location != "body":
+        schema = raw
+    schema_dict = schema if isinstance(schema, dict) else {}
+    if location == "body":
+        if schema_dict.get("type") == "array":
+            schema_dict = schema_dict.get("items") or {}
+        expanded = _params_from_schema(schema_dict, "body")
+        if expanded:
+            return expanded
+        return [
+            APIParameter(
+                name=name,
+                location="body",
+                required=bool(raw.get("required")),
+                example=_example_for(schema_dict),
+                schema_type="string",
+            )
+        ]
+    return [
+        APIParameter(
+            name=name,
+            location=location,
+            required=bool(raw.get("required")),
+            example=_example_for(schema_dict),
+            schema_type=str(schema_dict.get("type") or "string"),
+        )
+    ]
+
+
 def parse_openapi(document: Dict[str, Any], spec_url: str) -> List[APIOperation]:
     """Turn an OpenAPI 2/3 document into request templates."""
     if not isinstance(document, dict):
@@ -194,49 +242,7 @@ def parse_openapi(document: Dict[str, Any], spec_url: str) -> List[APIOperation]
                 continue
             params: List[APIParameter] = []
             for raw in [*shared_params, *(operation.get("parameters") or [])]:
-                if not isinstance(raw, dict):
-                    continue
-                if "$ref" in raw:
-                    raw = _resolve_ref(document, str(raw["$ref"]))
-                name = str(raw.get("name") or "").strip()
-                location = str(raw.get("in") or "query")
-                if not name:
-                    continue
-                schema = raw.get("schema") or {}
-                if isinstance(schema, dict) and "$ref" in schema:
-                    schema = _resolve_ref(document, str(schema["$ref"]))
-                # Swagger 2 describes non-body parameters inline (type/default on
-                # the parameter itself) instead of under a ``schema`` object.
-                if not schema and location != "body":
-                    schema = raw
-                if location == "body":
-                    if isinstance(schema, dict) and schema.get("type") == "array":
-                        schema = schema.get("items") or {}
-                    expanded = _params_from_schema(schema, "body")
-                    if expanded:
-                        params.extend(expanded)
-                    else:
-                        params.append(
-                            APIParameter(
-                                name=name,
-                                location="body",
-                                required=bool(raw.get("required")),
-                                example=_example_for(schema if isinstance(schema, dict) else {}),
-                                schema_type="string",
-                            )
-                        )
-                    continue
-                params.append(
-                    APIParameter(
-                        name=name,
-                        location=location,
-                        required=bool(raw.get("required")),
-                        example=_example_for(schema if isinstance(schema, dict) else {}),
-                        schema_type=str((schema or {}).get("type") or "string")
-                        if isinstance(schema, dict)
-                        else "string",
-                    )
-                )
+                params.extend(_parameters_from_raw(document, raw))
 
             content_type = ""
             consumes = operation.get("consumes") or document.get("consumes") or []
@@ -298,11 +304,11 @@ def parse_openapi(document: Dict[str, Any], spec_url: str) -> List[APIOperation]
 def _maybe_yaml(text: str) -> Optional[Dict[str, Any]]:
     try:
         import yaml  # type: ignore
-    except Exception:
+    except ImportError:
         return None
     try:
         payload = yaml.safe_load(text)
-    except Exception:
+    except (yaml.YAMLError, ValueError, TypeError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -319,7 +325,7 @@ def parse_spec_text(text: str, spec_url: str) -> List[APIOperation]:
     if text.startswith("{"):
         try:
             document = json.loads(text)
-        except Exception:
+        except json.JSONDecodeError:
             document = None
     if document is None:
         document = _maybe_yaml(text)
@@ -351,14 +357,14 @@ class OpenAPIFinder:
     async def _probe(self, url: str) -> List[APIOperation]:
         try:
             response = await asyncio.wait_for(self.http.get(url, cache=True), timeout=self.timeout)
-        except Exception:
+        except (asyncio.TimeoutError, OSError, RuntimeError, ValueError, TypeError):
             return []
         if getattr(response, "error", None) or not getattr(response, "text", ""):
             return []
         content_type = ""
         try:
             content_type = response.header("content-type")
-        except Exception:
+        except (AttributeError, TypeError, KeyError):
             pass
         if "html" in content_type.lower() and "<html" in response.text[:500].lower():
             return []

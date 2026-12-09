@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent
 
@@ -130,9 +130,10 @@ def step(message: str) -> None:
 
 def version_line(old: str, new: str) -> str:
     if ui is not None and ui.enabled():
-        return (f"{ui.paint(old, ui.GREY)} "
-                f"{ui.paint('\u2192', ui.BRAND, ui.BOLD)} "
-                f"{ui.paint(new, ui.GREEN, ui.BOLD)}")
+        # Keep the arrow out of the f-string expression: backslashes inside
+        # f-string expressions are a 3.12+ feature and this project supports 3.9.
+        arrow = ui.paint("\u2192", ui.BRAND, ui.BOLD)
+        return f"{ui.paint(old, ui.GREY)} {arrow} {ui.paint(new, ui.GREEN, ui.BOLD)}"
     return f"{old} -> {new}"
 
 
@@ -169,8 +170,8 @@ def git(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
         result = subprocess.run(
             ["git", *args], cwd=ROOT, capture_output=True, text=True
         )
-    except FileNotFoundError:
-        raise RuntimeError("git is not installed or not found on PATH.")
+    except FileNotFoundError as exc:
+        raise RuntimeError("git is not installed or not found on PATH.") from exc
     if check and result.returncode != 0:
         detail = (result.stderr.strip() or result.stdout.strip()).splitlines()
         raise RuntimeError(
@@ -234,7 +235,7 @@ def fetch_state(branch: str) -> tuple[int, int]:
     tracking = resolve_tracking_branch(branch)
     # rev-list --left-right: left count is HEAD (ahead), right count is tracking (behind)
     counts = out(git(["rev-list", "--left-right", "--count", f"HEAD...{tracking}"]))
-    ahead_s, behind_s = (counts.split() + ["0", "0"])[:2]
+    ahead_s, behind_s = [*counts.split(), "0", "0"][:2]
     return int(behind_s), int(ahead_s)
 
 

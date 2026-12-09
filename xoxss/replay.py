@@ -211,7 +211,7 @@ async def run_replay(args: argparse.Namespace, console: Console) -> int:
     console.info(f"Finding: {item.get('finding_id', '?')}  {item.get('kind', '')}")
     console.info(f"Request: {method} {truncate(url, 160)}")
     if body:
-        console.info(f"Body: {truncate(body, 200)}", important=False)
+        console.debug(f"Body: {truncate(body, 200)}")
 
     stats = ScanStats(urls_total=1)
     http = HttpEngine(

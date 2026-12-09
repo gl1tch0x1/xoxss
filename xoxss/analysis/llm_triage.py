@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from urllib.request import Request, urlopen
 
+from xoxss.core.diagnostics import Diagnostics
+
 
 @dataclass
 class SanitizerAnalysisResult:
@@ -63,6 +65,7 @@ class LLMTriageEngine:
         model: Optional[str] = None,
         endpoint: Optional[str] = None,
         timeout: float = 12.0,
+        diagnostics: Optional[Diagnostics] = None,
     ) -> None:
         try:
             from xoxss.core.config import load_dotenv
@@ -81,6 +84,7 @@ class LLMTriageEngine:
         self.model = (model or os.environ.get("XOXSS_LLM_MODEL", "")).strip()
         self.endpoint = (endpoint or os.environ.get("XOXSS_LLM_ENDPOINT", "")).strip()
         self.timeout = timeout
+        self.diagnostics = diagnostics
 
         # Smart provider deduction
         if not self.provider or self.provider == "none":
@@ -117,6 +121,11 @@ class LLMTriageEngine:
     # -------------------------------------------------------------------------
     # 1. Custom Sanitizer Bypass Analysis
     # -------------------------------------------------------------------------
+    def _record_failure(self, stage: str, error: BaseException) -> None:
+        """Report a parse/handling failure to the scan that owns this engine."""
+        if self.diagnostics is not None:
+            self.diagnostics.record("llm_triage", error, stage=stage)
+
     def analyze_custom_sanitizer(self, sanitizer_code: str, test_input: str = "") -> SanitizerAnalysisResult:
         """
         Analyze custom sanitization code to identify regex/parsing bypasses.
@@ -152,8 +161,8 @@ class LLMTriageEngine:
                     bypass_payload=str(data.get("bypass_payload", "")),
                     confidence=float(data.get("confidence", 0.7)),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_failure("sanitizer response parse", exc)
 
         return self._fallback_sanitizer_analysis(sanitizer_code)
 
@@ -226,8 +235,8 @@ class LLMTriageEngine:
                     has_custom_sinks=bool(data.get("has_custom_sinks", False)),
                     dangerous_directives=list(data.get("dangerous_directives", [])),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_failure("component response parse", exc)
 
         return self._fallback_component_classification(code_slice)
 
@@ -298,8 +307,8 @@ class LLMTriageEngine:
                     payload=str(data.get("payload", "<svg/onload=window.__xoxss_verify('stored')>")),
                     reasoning=str(data.get("reasoning", "")),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_failure("stored-plan response parse", exc)
 
         return StoredXSSPlan(
             endpoint=api_endpoint,

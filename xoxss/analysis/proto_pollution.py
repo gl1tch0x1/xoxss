@@ -5,7 +5,7 @@ Prototype pollution detection module.
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -40,7 +40,7 @@ class PrototypePollutionDetector:
     """
 
     # Framework detection patterns
-    FRAMEWORK_PATTERNS = {
+    FRAMEWORK_PATTERNS: ClassVar = {
         'jQuery': re.compile(r'jquery[-.]?(\d+\.\d+\.\d+)', re.I),
         'Lodash': re.compile(r'lodash[-.]?(\d+\.\d+\.\d+)', re.I),
         'Underscore': re.compile(r'underscore[-.]?(\d+\.\d+\.\d+)', re.I),
@@ -50,7 +50,7 @@ class PrototypePollutionDetector:
     }
 
     # Pollution source patterns
-    POLLUTION_PATTERNS = {
+    POLLUTION_PATTERNS: ClassVar = {
         PollutionSource.MERGE: [
             r'(?:Object\s*\.\s*)?merge\s*\(',
             r'Object\s*\.\s*assign\s*\(',
@@ -74,7 +74,7 @@ class PrototypePollutionDetector:
     }
 
     # Known gadget chains
-    GADGET_CHAINS = [
+    GADGET_CHAINS: ClassVar = [
         'innerHTML',
         'outerHTML',
         'document.write',
@@ -87,7 +87,7 @@ class PrototypePollutionDetector:
     ]
 
     # Vulnerable framework versions
-    VULNERABLE_VERSIONS = {
+    VULNERABLE_VERSIONS: ClassVar = {
         'jQuery': ['1.12.0', '1.12.1', '1.12.2', '1.12.3', '1.12.4'],
         'Lodash': ['4.17.11', '4.17.12', '4.17.13', '4.17.14', '4.17.15'],
     }

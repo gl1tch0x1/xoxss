@@ -3,7 +3,7 @@ DOM XSS analysis module.
 """
 
 import re
-from typing import List, Optional
+from typing import ClassVar, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
@@ -198,7 +198,7 @@ class DOMAnalyzer:
 
     # Sink patterns
         # Sink patterns
-    SINK_PATTERNS = {
+    SINK_PATTERNS: ClassVar = {
         # --- Original ---
         DOMSink.INNER_HTML: r'\.innerHTML\s*\+?=',
         DOMSink.OUTER_HTML: r'\.outerHTML\s*\+?=',
@@ -276,7 +276,7 @@ class DOMAnalyzer:
     }
 
     # Source patterns
-    SOURCE_PATTERNS = {
+    SOURCE_PATTERNS: ClassVar = {
         # --- Original ---
         DOMSource.LOCATION_HASH: r'location\.hash',
         DOMSource.LOCATION_SEARCH: r'location\.search',
@@ -351,7 +351,7 @@ class DOMAnalyzer:
     }
 
     # Sanitizer patterns
-    SANITIZER_PATTERNS = [
+    SANITIZER_PATTERNS: ClassVar = [
         r'DOMPurify\.sanitize',
         r'sanitize-html',
         r'sanitize',

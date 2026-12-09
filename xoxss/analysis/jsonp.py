@@ -3,7 +3,7 @@ JSONP endpoint detection and analysis module.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass
 
 
@@ -32,14 +32,14 @@ class JSONPAnalyzer:
     """
 
     # Common JSONP callback parameter names
-    CALLBACK_PARAMS = [
+    CALLBACK_PARAMS: ClassVar = [
         'callback', 'jsonp', 'cb', 'jsoncallback', 'callback_func',
         'callbackFunction', 'jsonpCallback', 'jsonpcallback',
         'successCallback', 'jsonp_callback', 'json_callback',
     ]
 
     # Known JSONP gadgets from public services
-    KNOWN_GADGETS = {
+    KNOWN_GADGETS: ClassVar = {
         'google_apis': 'https://ajax.googleapis.com/ajax/services/feed/find?v=1.0&q=test&callback=',
         'flickr': 'https://api.flickr.com/services/feeds/photos_public.gne?format=json&jsoncallback=',
         'youtube': 'https://gdata.youtube.com/feeds/api/videos?q=test&alt=json-in-script&callback=',

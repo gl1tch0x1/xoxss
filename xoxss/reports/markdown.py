@@ -37,6 +37,7 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
         f"- **Redirects blocked:** {scanner.stats.redirects_blocked}",
         f"- **Dangling markup:** {scanner.stats.dangling_hits}",
         f"- **Response splitting:** {scanner.stats.response_splitting_hits}",
+        f"- **Detector failures:** {data['stats'].get('analyzer_errors', 0)}",
         f"- **XSS Findings:** {len(iter_report_findings(scanner))}",
         "",
     ]
@@ -44,6 +45,28 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
         lines += ["## Coverage notes", ""]
         lines.extend(f"- {note}" for note in data["coverage_notes"])
         lines.append("")
+    planner_block = data.get("planner") or {}
+    scheduler_stats = planner_block.get("scheduler") or {}
+    if scheduler_stats:
+        deferred_reasons = scheduler_stats.get("deferred_reasons") or {}
+        if isinstance(deferred_reasons, dict) and deferred_reasons:
+            reasons_text = ", ".join(
+                f"{reason}×{count}" for reason, count in sorted(deferred_reasons.items())
+            )
+        else:
+            reasons_text = "none"
+        lines += [
+            "## Planner",
+            "",
+            f"- **Enabled:** {planner_block.get('enabled')}",
+            f"- **Outcome:** {planner_block.get('outcome') or 'n/a'}",
+            f"- **Candidates:** {scheduler_stats.get('total', 0)} "
+            f"(deferred: {scheduler_stats.get('deferred', 0)}; reasons: {reasons_text})",
+            f"- **Duplicates suppressed:** {scheduler_stats.get('duplicates', 0)}",
+            "",
+            "Planner decisions control scheduling only; they are not vulnerability verdicts.",
+            "",
+        ]
     if scanner.mutation_findings:
         lines += ["## Input transformation observations", ""]
         for item in scanner.mutation_findings[:100]:

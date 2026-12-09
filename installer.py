@@ -25,7 +25,7 @@ import sys
 import tempfile
 import venv
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 MIN_PYTHON = (3, 9)
 

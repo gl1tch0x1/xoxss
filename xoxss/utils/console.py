@@ -4,6 +4,7 @@ Console abstraction, ANSI styling, live progress status line, and briefing UI.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -133,6 +134,8 @@ class Console:
         self._log_path: Optional[Path] = None
         self._events_path: Optional[Path] = Path(events_file) if events_file else None
         self._events_error_reported = False
+        self._events_prev_hash = "0" * 64
+        self._events_count = 0
         self._width_cache: Tuple[float, int] = (0.0, 100)
         if log_file:
             self._log_path = Path(log_file)
@@ -155,8 +158,15 @@ class Console:
         try:
             self._events_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
+                self._events_count += 1
+                event["event_id"] = f"ev_{self._events_count:06d}"
+                event["prev_hash"] = self._events_prev_hash
+                canonical = json.dumps(event, ensure_ascii=False, sort_keys=True, default=str)
+                event_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                event["hash"] = event_hash
                 with self._events_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+                self._events_prev_hash = event_hash
         except OSError as exc:
             if not self._events_error_reported:
                 self._events_error_reported = True

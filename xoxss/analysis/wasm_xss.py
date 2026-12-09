@@ -13,7 +13,7 @@ Detects XSS vulnerabilities in WebAssembly code:
 """
 
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import ClassVar, Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
@@ -63,7 +63,7 @@ class WASMXSSDetector:
     # ------------------------------------------------------------------
     # WASM sink patterns  (WASM_SINK_PATTERNS is an alias, both work)
     # ------------------------------------------------------------------
-    WASM_PATTERNS: Dict[WASMSink, List[str]] = {
+    WASM_PATTERNS: ClassVar[Dict[WASMSink, List[str]]] = {
 
         WASMSink.WASM_MODULE: [
             # --- Original ---
@@ -168,7 +168,7 @@ class WASMXSSDetector:
     # ------------------------------------------------------------------
     # Dangerous WASM integration patterns
     # ------------------------------------------------------------------
-    DANGEROUS_PATTERNS: List[str] = [
+    DANGEROUS_PATTERNS: ClassVar[List[str]] = [
         # --- Direct code execution ---
         r'eval\s*\(\s*instance\.exports',
         r'new\s+Function\s*\(\s*instance\.exports',
@@ -223,7 +223,7 @@ class WASMXSSDetector:
     # ------------------------------------------------------------------
     # WASM file patterns
     # ------------------------------------------------------------------
-    WASM_FILE_PATTERNS: List[str] = [
+    WASM_FILE_PATTERNS: ClassVar[List[str]] = [
         # --- Original ---
         r'\.wasm',
         r'application/wasm',
@@ -273,7 +273,7 @@ class WASMXSSDetector:
     # ------------------------------------------------------------------
     # Category-specific pattern sets (used by the new check_* methods)
     # ------------------------------------------------------------------
-    IMPORT_HIJACK_PATTERNS: List[str] = [
+    IMPORT_HIJACK_PATTERNS: ClassVar[List[str]] = [
         r'importObject\s*[:=]\s*\{\s*[^}]*\beval\b',
         r'importObject\s*[:=]\s*\{\s*[^}]*\bFunction\b',
         r'importObject\s*[:=]\s*\{\s*[^}]*\bdocument\.',
@@ -282,14 +282,14 @@ class WASMXSSDetector:
         r'imports?\s*[:=]\s*\{[^}]*\b(?:eval|Function|document|postMessage|fetch)\b',
     ]
 
-    STREAMING_FROM_USER_PATTERNS: List[str] = [
+    STREAMING_FROM_USER_PATTERNS: ClassVar[List[str]] = [
         r'compileStreaming\s*\(\s*(?:fetch|await\s+fetch)\s*\(\s*(?:user|input|params|query|body|request\.)',
         r'instantiateStreaming\s*\(\s*(?:fetch|await\s+fetch)\s*\(\s*(?:user|input|params|query|body|request\.)',
         r'\.instantiate\s*\([^)]*(?:user|input|param|query|body|attr|props)',
         r'WebAssembly\.(?:instantiate|compile)\s*\(\s*(?:user|input|param|query|body)',
     ]
 
-    MEMORY_TO_DOM_PATTERNS: List[str] = [
+    MEMORY_TO_DOM_PATTERNS: ClassVar[List[str]] = [
         r'String\.fromCharCode\.apply\s*\(\s*null\s*,\s*new\s+Uint8Array\s*\(\s*[^)]*memory',
         r'TextDecoder\([^)]*\)\.decode\s*\(\s*[^)]*memory',
         r'new\s+TextDecoder\([^)]*\)\.decode\s*\(\s*[^)]*\.buffer',
@@ -300,7 +300,7 @@ class WASMXSSDetector:
         r'new\s+Function\s*\(\s*[^)]*memory',
     ]
 
-    MEMORY_TO_URL_PATTERNS: List[str] = [
+    MEMORY_TO_URL_PATTERNS: ClassVar[List[str]] = [
         r'URL\.createObjectURL\s*\(\s*new\s+Blob\s*\(\s*\[\s*[^)]*memory',
         r'location\.(?:href|assign|replace)\s*=\s*[^;]*memory',
         r'\.src\s*=\s*[^;]*memory',
@@ -311,7 +311,7 @@ class WASMXSSDetector:
     # ------------------------------------------------------------------
     # XSS payloads for WASM testing
     # ------------------------------------------------------------------
-    WASM_XSS_PAYLOADS: List[str] = [
+    WASM_XSS_PAYLOADS: ClassVar[List[str]] = [
         # --- Baseline XSS (original) ---
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",

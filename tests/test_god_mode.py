@@ -49,7 +49,7 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch) -> None:
 #: Switches god mode deliberately leaves alone: operator-facing behaviour,
 #: safety controls, or modes that change the CLI contract rather than the
 #: amount of detection performed.
-OPERATOR_FLAGS = {
+OPERATOR_FLAGS: frozenset[str] = frozenset({
     "ai_only",  # replaces the deterministic corpus instead of adding to it
     "allow_scheme_downgrade",  # would send credentials over cleartext
     "auto",  # mode selector: a curated plan, not a capability flag
@@ -66,37 +66,39 @@ OPERATOR_FLAGS = {
     "mass",
     "no_browser",
     "no_color",
+    "no_planner",  # disables planner-driven scheduling; god mode keeps it on
     "no_resume",
     "no_state",
     "param_audit",
+    "profile_run",
     "quiet",
     "remote_payloads",  # third-party payload downloads stay opt-in
     "show_browser",
     "show_secrets",  # secret masking stays on
     "verbose",
-}
+})
 
 #: Enabled only when a usable browser backend is available.
-BROWSER_ONLY = {
+BROWSER_ONLY: frozenset[str] = frozenset({
     "browser_discovery",
     "fragment_xss",
     "headless",
     "screenshot",
     "spa_crawl",
-}
+})
 
 #: Enabled only when an API key is actually configured.
-KEY_ONLY = {"ai"}
+KEY_ONLY: frozenset[str] = frozenset({"ai"})
 
 #: Enabled only when the optional recon stack is installed.
-RECON_ONLY = {
+RECON_ONLY: frozenset[str] = frozenset({
     "allow_subdomains",
     "external_tools",  # additionally needs a supported binary on PATH
     "mine_params",
     "openapi",
     "passive_urls",
     "subdomains",
-}
+})
 
 
 def default_false_booleans() -> Set[str]:

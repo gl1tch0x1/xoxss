@@ -124,7 +124,7 @@ def parse_katana(text: str) -> ExternalCrawl:
     for line in parse_lines(text):
         try:
             row = json.loads(line)
-        except Exception:
+        except json.JSONDecodeError:
             if line.startswith(("http://", "https://")):
                 crawl.urls.append(line)
             continue
@@ -159,7 +159,7 @@ def parse_dalfox(text: str) -> List[ExternalFinding]:
         try:
             parsed = json.loads(line)
             row = parsed if isinstance(parsed, dict) else {"raw": parsed}
-        except Exception:
+        except json.JSONDecodeError:
             # Plain mode: [VULN] / [POC] blocks.
             if not re.search(r"\[(?:V|VULN|POC|FOUND)\]", line, re.I):
                 continue
@@ -194,7 +194,7 @@ def parse_nuclei(text: str) -> List[ExternalFinding]:
     for line in parse_lines(text):
         try:
             row = json.loads(line)
-        except Exception:
+        except json.JSONDecodeError:
             continue
         if not isinstance(row, dict):
             continue
@@ -231,7 +231,7 @@ def parse_ffuf(text: str) -> List[Dict[str, Any]]:
         return []
     try:
         payload = json.loads(stripped[start:])
-    except Exception:
+    except json.JSONDecodeError:
         return []
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
@@ -253,6 +253,78 @@ def parse_ffuf(text: str) -> List[Dict[str, Any]]:
     return rows
 
 
+_ARJUN_PARAMETER_FIELDS = frozenset({
+    "params", "parameters", "found", "found_params", "found_parameters",
+    "parameter_names", "get", "post", "json", "xml",
+})
+
+
+def _arjun_names(value: Any, *, under_parameter_field: bool = False) -> Set[str]:
+    """Extract parameter names from an Arjun value of unknown shape."""
+    found: Set[str] = set()
+    if isinstance(value, str):
+        if under_parameter_field and value.strip():
+            found.add(value.strip())
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                found.add(item.strip())
+            else:
+                found.update(
+                    _arjun_names(item, under_parameter_field=under_parameter_field)
+                )
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key_lower = str(key).lower()
+            if key_lower in _ARJUN_PARAMETER_FIELDS:
+                found.update(_arjun_names(item, under_parameter_field=True))
+            elif (
+                under_parameter_field
+                and key_lower in ("name", "parameter", "param")
+                and isinstance(item, str)
+            ):
+                if item.strip():
+                    found.add(item.strip())
+            elif (
+                under_parameter_field
+                and isinstance(item, (bool, int, float))
+                and item
+            ):
+                found.add(str(key))
+            elif isinstance(item, (dict, list)):
+                found.update(
+                    _arjun_names(item, under_parameter_field=under_parameter_field)
+                )
+    return found
+
+
+def _arjun_visit(
+    value: Any, output: Dict[str, Set[str]], inherited_url: str = ""
+) -> None:
+    """Accumulate ``{url: names}`` across Arjun's row- and map-shaped exports."""
+    if isinstance(value, list):
+        for item in value:
+            _arjun_visit(item, output, inherited_url)
+        return
+    if not isinstance(value, dict):
+        return
+    row_url = str(
+        value.get("url") or value.get("target") or value.get("endpoint") or inherited_url
+    )
+    if row_url.startswith(("http://", "https://")):
+        found = _arjun_names(value)
+        if found:
+            output.setdefault(row_url, set()).update(found)
+    for key, item in value.items():
+        key_text = str(key)
+        if key_text.startswith(("http://", "https://")):
+            found = _arjun_names(item)
+            if found:
+                output.setdefault(key_text, set()).update(found)
+        elif isinstance(item, (dict, list)):
+            _arjun_visit(item, output, row_url)
+
+
 def parse_arjun_json(text: str) -> Dict[str, List[str]]:
     """Parse Arjun JSON exports into ``{url: [parameter, ...]}`` mappings.
 
@@ -269,69 +341,18 @@ def parse_arjun_json(text: str) -> Dict[str, List[str]]:
             raw = raw[start:end + 1]
     try:
         document = json.loads(raw)
-    except Exception:
+    except json.JSONDecodeError:
         # Some builds write one JSON object per line.
         rows: List[Any] = []
         for line in (text or "").splitlines():
             try:
                 rows.append(json.loads(line))
-            except Exception:
+            except json.JSONDecodeError:
                 continue
         document = rows
 
     output: Dict[str, Set[str]] = {}
-    parameter_fields = {
-        "params", "parameters", "found", "found_params", "found_parameters",
-        "parameter_names", "get", "post", "json", "xml",
-    }
-
-    def names(value: Any, *, under_parameter_field: bool = False) -> Set[str]:
-        found: Set[str] = set()
-        if isinstance(value, str):
-            if under_parameter_field and value.strip():
-                found.add(value.strip())
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, str) and item.strip():
-                    found.add(item.strip())
-                else:
-                    found.update(names(item, under_parameter_field=under_parameter_field))
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                key_lower = str(key).lower()
-                if key_lower in parameter_fields:
-                    found.update(names(item, under_parameter_field=True))
-                elif under_parameter_field and key_lower in ("name", "parameter", "param") and isinstance(item, str):
-                    if item.strip():
-                        found.add(item.strip())
-                elif under_parameter_field and isinstance(item, (bool, int, float)) and item:
-                    found.add(str(key))
-                elif isinstance(item, (dict, list)):
-                    found.update(names(item, under_parameter_field=under_parameter_field))
-        return found
-
-    def visit(value: Any, inherited_url: str = "") -> None:
-        if isinstance(value, list):
-            for item in value:
-                visit(item, inherited_url)
-            return
-        if not isinstance(value, dict):
-            return
-        row_url = str(value.get("url") or value.get("target") or value.get("endpoint") or inherited_url)
-        if row_url.startswith(("http://", "https://")):
-            found = names(value)
-            if found:
-                output.setdefault(row_url, set()).update(found)
-        for key, item in value.items():
-            key_text = str(key)
-            if key_text.startswith(("http://", "https://")):
-                found = names(item)
-                if found:
-                    output.setdefault(key_text, set()).update(found)
-            elif isinstance(item, (dict, list)):
-                visit(item, row_url)
-
-    visit(document)
+    _arjun_visit(document, output)
     return {url: sorted(params) for url, params in output.items() if params}
 
 
@@ -343,7 +364,7 @@ def parse_x8_json(text: str, url: str = "") -> Dict[str, List[str]]:
         # parameter-name arrays from a JSON object without treating text as names.
         try:
             document = json.loads((text or "").strip())
-        except Exception:
+        except json.JSONDecodeError:
             document = None
         collected: Set[str] = set()
         def collect(value: Any) -> None:
@@ -402,26 +423,26 @@ def parse_wfuzz_json(text: str) -> List[ExternalFinding]:
     for line in parse_lines(text):
         try:
             items = json.loads(line)
-            if not isinstance(items, list):
-                items = [items]
-            for row in items:
-                if not isinstance(row, dict):
-                    continue
-                url = str(row.get("url") or "")
-                payload = str(row.get("payload") or "")
-                code = int(row.get("code") or 0)
-                if url and code in (200, 301, 302, 500):
-                    findings.append(
-                        ExternalFinding(
-                            tool="wfuzz",
-                            url=url,
-                            payload=payload,
-                            evidence=f"HTTP {code}",
-                            severity="medium" if code == 200 else "low",
-                        )
-                    )
-        except Exception:
+        except json.JSONDecodeError:
             continue
+        if not isinstance(items, list):
+            items = [items]
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            url = str(row.get("url") or "")
+            payload = str(row.get("payload") or "")
+            code = int(row.get("code") or 0)
+            if url and code in (200, 301, 302, 500):
+                findings.append(
+                    ExternalFinding(
+                        tool="wfuzz",
+                        url=url,
+                        payload=payload,
+                        evidence=f"HTTP {code}",
+                        severity="medium" if code == 200 else "low",
+                    )
+                )
     return findings
 
 

@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
+from xoxss.core.diagnostics import Diagnostics
 from xoxss.analysis.ast_taint import SOURCE_PATTERNS, SINK_PATTERNS, strip_comments
 from xoxss.analysis.cst_taint import AVAILABLE as HAS_TREE_SITTER, analyze_javascript_cst
 from xoxss.analysis.framework_sinks import (
@@ -59,16 +60,27 @@ class DfgSlicer:
     and generates minimal code slices for verified source-to-sink flows.
     """
 
-    def __init__(self, code: str = "", url: str = "") -> None:
+    def __init__(
+        self,
+        code: str = "",
+        url: str = "",
+        diagnostics: Optional[Diagnostics] = None,
+    ) -> None:
         self.raw_code = code or ""
         self.url = url
+        self.diagnostics = diagnostics
         self.code = strip_comments(self.raw_code[:3_000_000]) if self.raw_code else ""
         self.lines = self.raw_code.splitlines() if self.raw_code else []
 
     @classmethod
-    def analyze_script(cls, code: str, url: str = "") -> List[DfgFlow]:
+    def analyze_script(
+        cls,
+        code: str,
+        url: str = "",
+        diagnostics: Optional[Diagnostics] = None,
+    ) -> List[DfgFlow]:
         """Convenience method to construct and analyze a script in one call."""
-        return cls(code, url).analyze()
+        return cls(code, url, diagnostics).analyze()
 
     def analyze(self) -> List[DfgFlow]:
         """
@@ -117,8 +129,13 @@ class DfgSlicer:
                     )
                 if flows:
                     return flows
-            except Exception:
-                pass
+            except Exception as exc:
+                # Degrading to the lexical DFG pass hides a broken enhanced
+                # slice behind an apparently clean result.
+                if self.diagnostics is not None:
+                    self.diagnostics.record(
+                        "dfg_slicer", exc, stage="enhanced slice fallback"
+                    )
 
         # 2. Enhanced Fallback: Async & Scoped Lexical DFG Analysis
         return self._analyze_lexical_dfg()

@@ -112,14 +112,20 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
     # One optional section per finding class; the complexity is data-driven
     # report schema, not control flow.  Tracked with the other writers for
     # section-helper extraction.
+    payload = report_payload(scanner)
+    planner_block = payload.get("planner") or {}
+    scheduler_stats = planner_block.get("scheduler") or {}
     cards = "".join(
         [
             _card("Duration", fmt_duration(scanner.stats.elapsed)),
             _card("URLs", f"{scanner.stats.urls_done}/{scanner.stats.urls_total}"),
             _card("URLs failed", scanner.stats.urls_failed),
+            _card("Detector failures", scanner.stats.analyzer_errors),
             _card("Endpoints", len(scanner.endpoints)),
             _card("Requests", scanner.stats.requests),
             _card("Payloads", scanner.stats.payloads),
+            _card("Planner outcome", planner_block.get("outcome") or "n/a"),
+            _card("Candidates deferred", scheduler_stats.get("deferred", 0)),
             _card("WAF", scanner.waf.label()),
             _card("Vulnerable libs", len(scanner.vulnerable_libs)),
             _card("JSONP", len(scanner.jsonp_findings)),
@@ -137,12 +143,39 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
 
     content_parts = []
 
-    coverage_notes = report_payload(scanner).get("coverage_notes", [])
+    coverage_notes = payload.get("coverage_notes", [])
     if coverage_notes:
         content_parts.append(
             "<h2>Coverage notes</h2><ul>"
             + "".join(f"<li>{html_lib.escape(str(note))}</li>" for note in coverage_notes)
             + "</ul>"
+        )
+
+    if scheduler_stats:
+        deferred_reasons = scheduler_stats.get("deferred_reasons") or {}
+        if isinstance(deferred_reasons, dict) and deferred_reasons:
+            reasons_text = ", ".join(
+                f"{html_lib.escape(str(reason))} × {html_lib.escape(str(count))}"
+                for reason, count in sorted(deferred_reasons.items())
+            )
+        else:
+            reasons_text = "none"
+        states = scheduler_stats.get("states") or {}
+        states_text = ", ".join(
+            f"{html_lib.escape(str(state))}: {html_lib.escape(str(count))}"
+            for state, count in sorted(states.items())
+        ) or "none"
+        content_parts.append(
+            "<h2>Planner</h2><ul>"
+            f"<li>Enabled: {html_lib.escape(str(planner_block.get('enabled')))}</li>"
+            f"<li>Outcome: {html_lib.escape(str(planner_block.get('outcome') or 'n/a'))}</li>"
+            f"<li>Candidates: {html_lib.escape(str(scheduler_stats.get('total', 0)))} "
+            f"(states: {states_text})</li>"
+            f"<li>Deferred: {html_lib.escape(str(scheduler_stats.get('deferred', 0)))} "
+            f"({reasons_text})</li>"
+            f"<li>Duplicates suppressed: {html_lib.escape(str(scheduler_stats.get('duplicates', 0)))}</li>"
+            "</ul><p>Planner decisions control scheduling only; they are not "
+            "vulnerability verdicts.</p>"
         )
 
     if scanner.mutation_findings:

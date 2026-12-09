@@ -55,7 +55,10 @@ jobs:
         run: pyright
 
       - name: Lint
-        run: ruff check xoxss tests benchmarks
+        # installer.py/updater.py are linted too: they run on the oldest
+        # supported interpreter and previously shipped a 3.12-only f-string
+        # escape that broke Python 3.9 before the package was even imported.
+        run: ruff check xoxss tests benchmarks installer.py updater.py
 
       - name: DOM false-positive guards
         run: python benchmarks/test_dom_guards.py

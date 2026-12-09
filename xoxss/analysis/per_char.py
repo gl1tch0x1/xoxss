@@ -2,7 +2,7 @@
 Per-character probe module for precise XSS context detection.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, ClassVar, Dict, List, Optional, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -52,7 +52,7 @@ class PerCharProbe:
     """
 
     # Special characters to probe
-    PROBE_CHARS = [
+    PROBE_CHARS: ClassVar = [
         '<', '>', '"', "'", '(', ')', '=', '/', '\\', '&', ';',
         ' ', '\t', '\n', '\r', '{', '}', '[', ']', '|', '`', '!',
         '@', '#', '$', '%', '^', '*', '~', '+', '-', '.', ',',
@@ -67,7 +67,7 @@ class PerCharProbe:
         self._probe_marker = "X0XSS_CH4R_PR0B3"
 
     # Character survival rules per context
-    CONTEXT_CHAR_RULES = {
+    CONTEXT_CHAR_RULES: ClassVar = {
         ProbeContext.HTML: {
             'surviving': ['<', '>', '"', "'", ';'],
             'escaped': ['<', '>', '"', "'"],

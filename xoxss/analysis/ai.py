@@ -265,6 +265,8 @@ class AIAnalyzer:
         try:
             getattr(self.console, level)(message)
         except Exception:
+            # A broken console must never abort analysis, and a failed log
+            # write detects nothing.  Deliberately silent.
             pass
 
     async def _chat(self, system_prompt: str, user_prompt: str) -> Optional[str]:

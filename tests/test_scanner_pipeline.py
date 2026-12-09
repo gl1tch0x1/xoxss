@@ -7,12 +7,13 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from xoxss.core.config import ScanConfig
+from xoxss.core.http import HttpResponse
 from xoxss.scan.injection import InjectionPoint
 from xoxss.scan.reflection import analyze_reflection
 from xoxss.scanner import XSSScanner
@@ -341,7 +342,8 @@ def test_failed_stored_check_does_not_poison_later_payloads(tmp_path: Path) -> N
             point,
             _STORED_PAYLOAD,
             _STORED_TOKEN,
-            _StubResponse("<html><body>no marker</body></html>"),
+            # The scanner only reads .text/.header() from the response.
+            cast(HttpResponse, _StubResponse("<html><body>no marker</body></html>")),
             info,
         )
     )

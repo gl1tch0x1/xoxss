@@ -4,7 +4,7 @@ Tracks additional sinks: postMessage, Web Speech API, Web Audio API, etc.
 """
 
 import re
-from typing import List
+from typing import ClassVar, List
 from dataclasses import dataclass
 from enum import Enum
 
@@ -115,7 +115,7 @@ class EnhancedSinkTracker:
     """
 
     # Sink patterns
-    SINK_PATTERNS = {
+    SINK_PATTERNS: ClassVar = {
         EnhancedSink.POSTMESSAGE: [
             r"addEventListener\s*\(\s*[\"']message[\"']",
             r"window\.onmessage\s*=",

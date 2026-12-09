@@ -9,7 +9,7 @@ Detects and exploits XSS via WebSocket channels:
 """
 
 import re
-from typing import Dict, List, Set
+from typing import ClassVar, Dict, List, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -40,7 +40,7 @@ class WebSocketOOBDetector:
     """
 
     # WebSocket sink patterns
-    WEBSOCKET_SINK_PATTERNS = {
+    WEBSOCKET_SINK_PATTERNS: ClassVar = {
         WebSocketExfiltrationMethod.MESSAGE: [
             r'addEventListener\s*\(\s*["\']message',
             r'onmessage\s*=',
@@ -71,7 +71,7 @@ class WebSocketOOBDetector:
     }
 
     # Dangerous WebSocket integration patterns
-    DANGEROUS_PATTERNS = [
+    DANGEROUS_PATTERNS: ClassVar = [
         r'innerHTML\s*=\s*.*websocket',
         r'outerHTML\s*=\s*.*websocket',
         r'eval\s*\(\s*.*websocket',
@@ -84,7 +84,7 @@ class WebSocketOOBDetector:
     ]
 
     # WebSocket XSS payloads
-    WEBSOCKET_XSS_PAYLOADS = [
+    WEBSOCKET_XSS_PAYLOADS: ClassVar = [
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",
         "<svg onload=alert(1)>",

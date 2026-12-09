@@ -16,7 +16,7 @@ from xoxss.detection.header_injection import (
     header_value_risks,
     rank_header_candidates,
 )
-from xoxss.scanner import XSSScanner
+from xoxss.scanner import XSSScanner, fingerprint_identity
 
 
 def test_rank_header_candidates_prefers_redirect_parameters() -> None:
@@ -110,6 +110,11 @@ class _SplitScanner:
     def add_finding(self, finding: Any) -> bool:
         self.findings.append(finding)
         return True
+
+    def _test_id(self, *parts: Any) -> str:
+        """Audit correlation id for a probe (the production scanner derives
+        this from its marker registry; the double only needs stability)."""
+        return fingerprint_identity("|".join(str(part) for part in parts))
 
     @staticmethod
     def evidence_from_response(*_a: Any, **_k: Any) -> Dict[str, Any]:

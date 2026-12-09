@@ -4,7 +4,7 @@ Context detection module for precise XSS context identification.
 
 import html as html_lib
 import re
-from typing import List, Optional, Set, Tuple
+from typing import ClassVar, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -16,26 +16,71 @@ SPECIAL_CHARS = set("<>\"'`()=/\\ \t\r\n&-")
 # One HTML entity reference (named, decimal or hexadecimal).
 ENTITY_RE = re.compile(r"&(?:#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);")
 
+# One run of hex digits, used to validate ``\uXXXX`` / ``\xXX`` escapes after
+# the caller has already sliced the exact width.
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
 
-def decode_with_origin(text: str) -> List[Tuple[str, bool]]:
+
+def _decode_backslash_escapes(chunk: str, decoded: List[Tuple[str, bool]]) -> None:
+    """Decode ``\\``-style escapes, marking the escaped character as not raw.
+
+    Inside a JavaScript or JSON string ``\\"`` is an *escaped quote*: the
+    character is present in the source but it is consumed by the escape, so it
+    cannot terminate the string.  Counting it as a raw surviving delimiter
+    graded JSON-escaped reflections as executable.  The backslash itself is
+    dropped because it is not a character of the logical value being compared.
+    """
+    index = 0
+    length = len(chunk)
+    while index < length:
+        char = chunk[index]
+        if char != "\\" or index + 1 >= length:
+            decoded.append((char, True))
+            index += 1
+            continue
+        nxt = chunk[index + 1]
+        if nxt in "uU" and index + 5 < length and _HEX_RE.fullmatch(chunk[index + 2 : index + 6]):
+            decoded.append((chr(int(chunk[index + 2 : index + 6], 16)), False))
+            index += 6
+            continue
+        if nxt in "xX" and index + 3 < length and _HEX_RE.fullmatch(chunk[index + 2 : index + 4]):
+            decoded.append((chr(int(chunk[index + 2 : index + 4], 16)), False))
+            index += 4
+            continue
+        decoded.append((nxt, False))
+        index += 2
+
+
+def decode_with_origin(text: str, *, string_escape: bool = False) -> List[Tuple[str, bool]]:
     """Decode entities while remembering whether each character was raw.
 
     Returns ``[(character, was_raw), ...]``.  ``was_raw`` is ``False`` when the
     character came from ``&lt;``-style output, which is the signal that the
     server encoded the payload instead of reflecting it verbatim.
+
+    With ``string_escape`` the same rule is extended to ``\\"``-style escapes,
+    which only mean "encoded" when the surrounding text really is a JavaScript
+    or JSON string.
     """
     value = str(text or "")
     decoded: List[Tuple[str, bool]] = []
     position = 0
     for match in ENTITY_RE.finditer(value):
-        for char in value[position:match.start()]:
-            decoded.append((char, True))
+        segment = value[position : match.start()]
+        if string_escape:
+            _decode_backslash_escapes(segment, decoded)
+        else:
+            for char in segment:
+                decoded.append((char, True))
         unescaped = html_lib.unescape(match.group(0))
         for char in unescaped:
             decoded.append((char, False))
         position = match.end()
-    for char in value[position:]:
-        decoded.append((char, True))
+    if string_escape:
+        _decode_backslash_escapes(value[position:], decoded)
+    else:
+        for char in value[position:]:
+            decoded.append((char, True))
     return decoded
 
 
@@ -44,12 +89,18 @@ def analyze_char_survival(
     position: int,
     token: str,
     sent_payload: str,
+    *,
+    string_escape: bool = False,
 ) -> Tuple[Set[str], Set[str]]:
     """Position-aware character survival for the tail after ``token``.
 
     Only characters that appear at the corresponding offset *after* the marker
     count.  A raw presence elsewhere in the document (a legitimate ``<`` in
     surrounding markup, for example) never marks the payload executable.
+
+    ``string_escape`` must be set when the marker sits inside a JavaScript or
+    JSON string, so that ``\\"`` is read as an escaped quote rather than as a
+    delimiter that broke out of the string.
     """
     body = str(response or "")
     marker = str(token or "")
@@ -65,7 +116,7 @@ def analyze_char_survival(
         start = marker_at + len(marker)
         # Bound the windows so a pathological page cannot make this quadratic.
         received = body[start:start + max(256, len(sent_tail) * 16 + 64)]
-        decoded = decode_with_origin(received)
+        decoded = decode_with_origin(received, string_escape=string_escape)
         for offset, char in enumerate(sent_tail):
             if offset >= len(decoded):
                 break
@@ -82,7 +133,7 @@ def analyze_char_survival(
     sent_prefix = payload[:marker_offset]
     if sent_prefix:
         window = body[max(0, marker_at - max(256, len(sent_prefix) * 16 + 64)):marker_at]
-        decoded_prefix = decode_with_origin(window)
+        decoded_prefix = decode_with_origin(window, string_escape=string_escape)
         if len(decoded_prefix) >= len(sent_prefix):
             aligned = decoded_prefix[-len(sent_prefix):]
             for char, (received_char, was_raw) in zip(sent_prefix, aligned):
@@ -172,7 +223,7 @@ class ContextDetector:
     """
 
     # HTML tag patterns
-    TAG_PATTERNS = {
+    TAG_PATTERNS: ClassVar = {
         'script': r'<script[^>]*>',
         'style': r'<style[^>]*>',
         'textarea': r'<textarea[^>]*>',
@@ -185,7 +236,7 @@ class ContextDetector:
     }
 
     # Attribute patterns
-    ATTR_PATTERNS = {
+    ATTR_PATTERNS: ClassVar = {
         'href': r'\bhref\s*=',
         'src': r'\bsrc\s*=',
         'action': r'\baction\s*=',
@@ -200,7 +251,7 @@ class ContextDetector:
     }
 
     # Special characters for each context
-    CONTEXT_SPECIAL_CHARS = {
+    CONTEXT_SPECIAL_CHARS: ClassVar = {
         ContextType.HTML_BODY: {'<', '>', '"', "'", '(', ')', ';'},
         ContextType.ATTR_DOUBLE_QUOTED: {'"', '>', '<', ';'},
         ContextType.ATTR_SINGLE_QUOTED: {"'", '>', '<', ';'},
@@ -292,6 +343,62 @@ class ContextDetector:
             inert_reason=inert_reason,
         )
 
+    @staticmethod
+    def _script_context(tail: str) -> ContextType:
+        """Classify the JavaScript region that encloses the end of ``tail``.
+
+        Counting each delimiter's parity independently got the *innermost*
+        region wrong: a backtick inside ``"a ` b"`` made the count odd and
+        reported ``JAVASCRIPT_TEMPLATE`` even though the value sits in a
+        double-quoted string, which is what let a backtick survive and be
+        graded as a breakout.  Scanning left to right with escape and comment
+        awareness reports the region that is actually open at the sink.
+        """
+        state = "code"
+        index = 0
+        length = len(tail)
+        while index < length:
+            char = tail[index]
+            if state == "code":
+                if char == "/" and index + 1 < length and tail[index + 1] == "/":
+                    newline = tail.find("\n", index)
+                    if newline < 0:
+                        return ContextType.JAVASCRIPT_COMMENT
+                    index = newline + 1
+                    continue
+                if char == "/" and index + 1 < length and tail[index + 1] == "*":
+                    close = tail.find("*/", index + 2)
+                    if close < 0:
+                        return ContextType.JAVASCRIPT_COMMENT
+                    index = close + 2
+                    continue
+                if char == '"':
+                    state = "double"
+                elif char == "'":
+                    state = "single"
+                elif char == "`":
+                    state = "template"
+                index += 1
+                continue
+            if char == "\\":
+                # An escaped character is consumed by the string it belongs to.
+                index += 2
+                continue
+            if state == "double" and char == '"':
+                state = "code"
+            elif state == "single" and char == "'":
+                state = "code"
+            elif state == "template" and char == "`":
+                state = "code"
+            index += 1
+        if state == "double":
+            return ContextType.JAVASCRIPT_STRING_DOUBLE
+        if state == "single":
+            return ContextType.JAVASCRIPT_STRING_SINGLE
+        if state == "template":
+            return ContextType.JAVASCRIPT_TEMPLATE
+        return ContextType.JAVASCRIPT_CODE
+
     def _detect_context_type(
         self,
         response: str,
@@ -327,17 +434,7 @@ class ContextDetector:
             tail = before[script_open:]
             if ">" in tail:
                 tail = tail[tail.rfind(">") + 1:]
-            if tail.rfind("//") > tail.rfind("\n"):
-                return ContextType.JAVASCRIPT_COMMENT
-            if tail.rfind("/*") > tail.rfind("*/"):
-                return ContextType.JAVASCRIPT_COMMENT
-            if tail.count("`") % 2 == 1:
-                return ContextType.JAVASCRIPT_TEMPLATE
-            if tail.count('"') % 2 == 1:
-                return ContextType.JAVASCRIPT_STRING_DOUBLE
-            if tail.count("'") % 2 == 1:
-                return ContextType.JAVASCRIPT_STRING_SINGLE
-            return ContextType.JAVASCRIPT_CODE
+            return self._script_context(tail)
 
         # <style> ... </style>
         style_open = low.rfind("<style")

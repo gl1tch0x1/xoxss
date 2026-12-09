@@ -3,7 +3,7 @@ postMessage XSS detection module.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
@@ -32,7 +32,7 @@ class PostMessageAnalyzer:
     """
 
     # postMessage sink patterns
-    SINK_PATTERNS = {
+    SINK_PATTERNS: ClassVar = {
         PostMessageSink.ONMESSAGE: [
             r'\.onmessage\s*=',
             r'\w+\.onmessage\s*=',
@@ -48,7 +48,7 @@ class PostMessageAnalyzer:
     }
 
     # Origin validation patterns
-    ORIGIN_VALIDATION_PATTERNS = [
+    ORIGIN_VALIDATION_PATTERNS: ClassVar = [
         r'\.origin',
         r'event\.origin',
         r'checkOrigin',
@@ -57,7 +57,7 @@ class PostMessageAnalyzer:
     ]
 
     # Dangerous sink patterns
-    DANGEROUS_SINKS = [
+    DANGEROUS_SINKS: ClassVar = [
         r'\.innerHTML\s*=',
         r'\.outerHTML\s*=',
         r'\beval\s*\(',

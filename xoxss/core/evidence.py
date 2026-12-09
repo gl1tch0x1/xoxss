@@ -37,13 +37,13 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
-SENSITIVE_HEADER_NAMES = {
+SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset({
     "cookie",
     "cookie2",
     "set-cookie",
     "authorization",
     "proxy-authorization",
-}
+})
 
 # Cookie names that typically carry session material.
 SENSITIVE_COOKIE_RE = re.compile(

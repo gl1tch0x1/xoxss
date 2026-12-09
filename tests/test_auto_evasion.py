@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 from xoxss.cli_parser import build_parser
+from xoxss.scan.injection import InjectionPoint
+from xoxss.scan.reflection import ReflectionInfo
 from xoxss.scanner import (
     APP_NAME,
     DEFAULT_STATE_DIR,
@@ -24,17 +27,33 @@ def _args(*extra: str):
     )
 
 
-def _point():
-    return SimpleNamespace(
-        url="http://127.0.0.1:9/?q=1",
-        method="GET",
-        param="q",
-        value="1",
-        source="query",
-        param_source="discovered",
-        page_url="http://127.0.0.1:9/?q=1",
-        extra={},
+def _point() -> InjectionPoint:
+    """Minimal stand-in: the helpers under test only read these fields."""
+    return cast(
+        InjectionPoint,
+        SimpleNamespace(
+            url="http://127.0.0.1:9/?q=1",
+            method="GET",
+            param="q",
+            value="1",
+            source="query",
+            param_source="discovered",
+            page_url="http://127.0.0.1:9/?q=1",
+            extra={},
+        ),
     )
+
+
+def _info(**overrides: Any) -> ReflectionInfo:
+    """Minimal stand-in for a reflection probe result."""
+    fields: dict[str, Any] = {
+        "context": "html",
+        "reflected": True,
+        "executable": True,
+        "raw_specials": "<>",
+    }
+    fields.update(overrides)
+    return cast(ReflectionInfo, SimpleNamespace(**fields))
 
 
 class _Response:
@@ -53,7 +72,7 @@ def test_polyglot_without_confirmation_falls_through(monkeypatch) -> None:
         return _Response()
 
     monkeypatch.setattr(scanner, "send_point", fake_send)
-    info = SimpleNamespace(context="html", reflected=True, executable=False, raw_specials="<>")
+    info = _info(executable=False)
 
     handled = asyncio.run(
         scanner._try_polyglots(_point(), "token123", info, ("u", "q", "html"))
@@ -72,7 +91,7 @@ def test_auto_evasion_returns_improved_candidate(monkeypatch) -> None:
         return response
 
     monkeypatch.setattr(scanner, "send_point", fake_send)
-    info = SimpleNamespace(context="html", reflected=True, executable=True, raw_specials="<>")
+    info = _info()
     seed = "<script>alert('seedtoken')</script>"
 
     finding, best = asyncio.run(
@@ -93,7 +112,7 @@ def test_auto_evasion_without_executable_reflection_returns_nothing(monkeypatch)
         return _Response()
 
     monkeypatch.setattr(scanner, "send_point", fake_send)
-    info = SimpleNamespace(context="html", reflected=True, executable=True, raw_specials="<>")
+    info = _info()
     finding, best = asyncio.run(
         scanner._auto_evasion_pass(_point(), info, ("<script>x</script>", "t", info, "", None), "loc")
     )

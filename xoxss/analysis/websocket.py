@@ -12,7 +12,7 @@ import asyncio
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 try:  # aiohttp is a core dependency, but keep imports defensive
@@ -61,7 +61,7 @@ class WebSocketAnalyzer:
     """
 
     # WebSocket sink patterns
-    SINK_PATTERNS = {
+    SINK_PATTERNS: ClassVar = {
         WebSocketSink.ONMESSAGE: [
             r'\.onmessage\s*=',
             r'addEventListener\s*\(\s*["\']message["\']',
@@ -81,7 +81,7 @@ class WebSocketAnalyzer:
     }
 
     # WebSocket connection patterns
-    CONNECTION_PATTERNS = [
+    CONNECTION_PATTERNS: ClassVar = [
         r'new\s+WebSocket\s*\(',
         r'new\s+Socket\s*\(',
         r'\.connect\s*\(',

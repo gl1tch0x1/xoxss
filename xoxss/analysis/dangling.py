@@ -33,7 +33,7 @@ _WHITESPACE = " \t\r\n\f"
 
 #: Contexts in which a dangling tag can be opened by prefixing the payload.
 #: ``None`` means the payload cannot start a real tag in that context.
-_CONTEXT_PREFIXES = {
+_CONTEXT_PREFIXES: dict[str, str] = {
     "html": "",
     "attr_double": '">',
     "attr_single": "'>",

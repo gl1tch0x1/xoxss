@@ -14,9 +14,10 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from xoxss.core.diagnostics import Diagnostics
 from xoxss.analysis.ast_taint import TaintFlow, analyze_javascript
 
 
@@ -143,7 +144,7 @@ _WINDOW_BRACKET_RE = re.compile(
 _WINDOW_ENUM_RE = re.compile(
     r"Object\s*\.\s*(?:keys|getOwnPropertyNames)\s*\(\s*window\s*\)", re.I
 )
-_WINDOW_GLOBAL_BLOCKLIST = {
+_WINDOW_GLOBAL_BLOCKLIST: frozenset[str] = frozenset({
     "alert", "atob", "blur", "btoa", "caches", "cancelAnimationFrame", "close",
     "closed", "confirm", "console", "crypto", "customElements", "decodeURI",
     "decodeURIComponent", "devicePixelRatio", "document", "encodeURI",
@@ -156,7 +157,7 @@ _WINDOW_GLOBAL_BLOCKLIST = {
     "scrollTo", "scrollX", "scrollY", "self", "sessionStorage", "setInterval",
     "setTimeout", "speechSynthesis", "status", "stop", "structuredClone",
     "top", "window", "XMLHttpRequest", "__xoxss_hits", "__xoxss_init",
-}
+})
 _WINDOW_GLOBAL_BLOCKLIST_LOWER = {item.lower() for item in _WINDOW_GLOBAL_BLOCKLIST}
 _GRAPHQL_RE = re.compile(
     r"([\"'`])(?:https?://[^\"'`\s]+|/[^\"'`\s]*)?/graphql(?:/[^\"'`\s]*)?\1|"
@@ -248,11 +249,11 @@ _BASE_HREF_RE = re.compile(
     r"""<base[^>]+href=["']([^"']{2,300})["']""", re.I
 )
 
-_STATIC_EXTENSIONS = {
+_STATIC_EXTENSIONS: frozenset[str] = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif",
     ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".wav",
     ".ogg", ".pdf", ".zip", ".gz", ".tar", ".rar", ".7z", ".css", ".map",
-}
+})
 
 _SECRET_VALUE_MASK_THRESHOLD = 8
 
@@ -627,6 +628,7 @@ def analyze_javascript_intel(
     *,
     source: str = "",
     include_dom: bool = True,
+    diagnostics: Optional[Diagnostics] = None,
 ) -> JSIntel:
     intel = JSIntel(url=source or base_url, size=len(js or ""))
     intel.endpoints = extract_endpoints(js, base_url)
@@ -637,7 +639,7 @@ def analyze_javascript_intel(
     intel.sourcemaps = extract_sourcemaps(js, base_url)
     intel.chunks = extract_chunks(js, base_url)
     if include_dom:
-        intel.dom_flows = analyze_javascript(js, source or base_url)
+        intel.dom_flows = analyze_javascript(js, source or base_url, diagnostics)
     return intel
 
 

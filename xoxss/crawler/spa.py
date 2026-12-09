@@ -4,7 +4,7 @@ Handles hash-based routing, dynamic content loading, and client-side navigation.
 """
 
 import re
-from typing import List, Optional, Set
+from typing import ClassVar, List, Optional, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -34,7 +34,7 @@ class SPACrawler:
     """
 
     # Router detection patterns
-    ROUTER_PATTERNS = {
+    ROUTER_PATTERNS: ClassVar = {
         RouterType.HISTORY_API: [
             r"history\.pushState\s*\(",
             r"history\.replaceState\s*\(",
@@ -53,7 +53,7 @@ class SPACrawler:
     }
 
     # Framework detection patterns
-    FRAMEWORK_PATTERNS = {
+    FRAMEWORK_PATTERNS: ClassVar = {
         "React": r"React|ReactDOM|jsx|useRouter|useLocation",
         "Vue": r"Vue\.|vue-router|router\.push",
         "Angular": r"angular\.|@angular/router|Router\.navigate",

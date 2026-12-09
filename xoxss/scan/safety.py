@@ -8,6 +8,11 @@ it does not control, so every payload is normalised before it can be fired:
 
 * known callback hosts are rewritten to the reserved ``xoxss.invalid`` domain
   (RFC 6761: guaranteed not to resolve);
+* any other host used by a *loading* attribute (``src``/``action``/``poster`` to
+  a script, image, frame or form target) is rewritten the same way, so a corpus
+  entry cannot make the target's browser fetch third-party code.  XML namespace
+  declarations (``xmlns``) and ``xlink:href`` are left untouched: they are not
+  fetches, and rewriting them would break every SVG payload;
 * cookie/DOM exfiltration expressions are replaced with an inert marker when
   the payload also performs a network request.
 
@@ -56,11 +61,27 @@ _NETWORK_SINK_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Attributes whose URL the browser actually fetches or submits to.  ``href``
+#: is deliberately excluded: on an ``<a>`` it is a navigation, and in an SVG it
+#: is usually an ``xlink:href`` namespace reference that must survive verbatim.
+_RESOURCE_ATTR_RE = re.compile(
+    r"(?P<pre>\b(?:src|action|formaction|poster)\s*=\s*[\"']?)"
+    r"(?P<url>(?:https?:)?//[^\s\"'>]+)",
+    re.IGNORECASE,
+)
+
 _COOKIE_RE = re.compile(r"document\s*\.\s*cookie", re.IGNORECASE)
 _STORAGE_RE = re.compile(
     r"(?:localStorage|sessionStorage)\s*\.\s*(?:getItem|key)\s*\([^)]*\)",
     re.IGNORECASE,
 )
+
+
+def _neutralise_resource_url(match: "re.Match[str]") -> str:
+    """Point a loading attribute at the reserved host instead of a third party."""
+    if match.group("url").lower().startswith(SAFE_CALLBACK):
+        return match.group(0)
+    return match.group("pre") + SAFE_CALLBACK
 
 
 def sanitize_payload(payload: str) -> str:
@@ -72,6 +93,7 @@ def sanitize_payload(payload: str) -> str:
         return payload
 
     cleaned = _CALLBACK_RE.sub(SAFE_CALLBACK, payload)
+    cleaned = _RESOURCE_ATTR_RE.sub(_neutralise_resource_url, cleaned)
 
     # Only neuter cookie/storage reads when the payload also performs a
     # network request.  ``alert(document.cookie)`` is a harmless proof and is

@@ -9,7 +9,7 @@ Detects and tests XSS vulnerabilities via cookie injection:
 """
 
 import re
-from typing import Dict, List, Optional, Set
+from typing import ClassVar, Dict, List, Optional, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -41,7 +41,7 @@ class CookieXSSDetector:
     """
 
     # Cookie sink patterns
-    COOKIE_SINK_PATTERNS = {
+    COOKIE_SINK_PATTERNS: ClassVar = {
         CookieSink.DOCUMENT_COOKIE: [
             # --- original ---
             r'document\.cookie',
@@ -248,7 +248,7 @@ class CookieXSSDetector:
     }
 
     # Cookie attribute bypass patterns
-    ATTRIBUTE_BYPASS_PATTERNS = {
+    ATTRIBUTE_BYPASS_PATTERNS: ClassVar = {
         "samesite": [
             # --- original ---
             r'SameSite\s*=\s*None',
@@ -435,7 +435,7 @@ class CookieXSSDetector:
     }
 
     # XSS payloads for cookie injection
-    COOKIE_XSS_PAYLOADS = [
+    COOKIE_XSS_PAYLOADS: ClassVar = [
         # --- 1. Basic (original) ------------------------------------------
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",
@@ -536,7 +536,7 @@ class CookieXSSDetector:
     ]
 
     # Common cookie names that might be reflected
-    COMMON_COOKIE_NAMES = [
+    COMMON_COOKIE_NAMES: ClassVar = [
         # --- original ---
         "session",
         "sessionid",

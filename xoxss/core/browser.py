@@ -4,7 +4,9 @@ Browser backends for JavaScript-execution confirmation.
 Selenium is the default.  Playwright is an opt-in alternative with the same
 surface (``--browser playwright``): it needs no driver binaries, boots faster
 and works well in containers.  Keeping both out of the scan coordinator makes
-them independently testable.
+them independently testable: the coordinator talks to
+:class:`~xoxss.core.protocols.BrowserLike` / ``BrowserPoolLike`` only, so a
+scripted engine can stand in for either driver.
 """
 
 from __future__ import annotations
@@ -20,9 +22,9 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
-from xoxss.core.protocols import ConsoleLike
+from xoxss.core.protocols import BrowserLike, ConsoleLike
 
 #: Cleanup failures are expected (a driver may already be gone) but must stay
 #: observable in debug logs instead of vanishing into ``pass``.
@@ -183,6 +185,58 @@ def headed_diagnostic() -> str:
         "headed mode needs an X/Wayland display and none is set (DISPLAY is empty); "
         "use --headless, or wrap the command with `xvfb-run -a xoxss ...`"
     )
+
+
+def match_token(
+    data: Dict[str, Any], token: str
+) -> Optional[Dict[str, str]]:
+    """Decide whether collected browser telemetry contains our marker.
+
+    Shared by both engines and by the scan coordinator, so the confirmation
+    gate never depends on which concrete driver produced the data.
+    """
+    channels: List[str] = []
+    executed: bool = False
+    verified: bool = False
+    sink_name: str = ""
+    dom_path: str = ""
+    for key, label in (
+        ("verifications", "oracle-verified"),
+        ("hits", "js-executed"),
+        ("alerts", "alert"),
+        ("dialogs", "alert"),
+        ("sinks", "dom-sink"),
+        ("errors", "js-error"),
+    ):
+        for item in data.get(key) or []:
+            blob = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            if token not in blob:
+                continue
+            channels.append(f"{label}: {_truncate(blob, 200)}")
+            if key in ("verifications", "hits", "alerts", "dialogs"):
+                executed = True
+            if key == "verifications":
+                verified = True
+            if key == "sinks" and isinstance(item, dict):
+                # A sink entry only proves execution when the post-parse
+                # DOM still contains the marker in an executable construct.
+                if item.get("executed"):
+                    executed = True
+                if not sink_name and item.get("sink"):
+                    sink_name = str(item["sink"])
+                if not dom_path and item.get("dom_path"):
+                    dom_path = str(item["dom_path"])
+    if not channels:
+        return None
+    in_dom = "yes" if token in (data.get("html") or "") else "no"
+    return {
+        "evidence": " | ".join(channels[:4]),
+        "executed": "yes" if executed else "no",
+        "verified": "yes" if verified else "no",
+        "in_dom": in_dom,
+        "sink": sink_name,
+        "dom_path": dom_path,
+    }
 
 
 class BrowserEngine:
@@ -393,6 +447,8 @@ class BrowserEngine:
         self.driver = None
         try:
             await asyncio.to_thread(driver.quit)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             _LOGGER.debug("Selenium quit failed (driver already closed?): %s", exc)
 
@@ -495,61 +551,12 @@ class BrowserEngine:
         deadline = time.monotonic() + timeout
         while True:
             data = await self.collect()
-            hit = self._match(data, token)
+            hit = match_token(data, token)
             if hit:
                 return hit
             if time.monotonic() >= deadline:
                 return None
             await asyncio.sleep(0.15)
-
-    @staticmethod
-    def _match(data: Dict[str, Any], token: str) -> Optional[Dict[str, str]]:
-        channels: List[str] = []
-        executed: bool = False
-        verified: bool = False
-        sink_name: str = ""
-        dom_path: str = ""
-        for key, label in (
-            ("verifications", "oracle-verified"),
-            ("hits", "js-executed"),
-            ("alerts", "alert"),
-            ("dialogs", "alert"),
-            ("sinks", "dom-sink"),
-            ("errors", "js-error"),
-        ):
-            for item in data.get(key) or []:
-                blob = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
-                if token not in blob:
-                    continue
-                channels.append(f"{label}: {_truncate(blob, 200)}")
-                if key in ("verifications", "hits", "alerts", "dialogs"):
-                    executed = True
-                if key == "verifications":
-                    verified = True
-                if key == "sinks" and isinstance(item, dict):
-                    # A sink entry only proves execution when the post-parse
-                    # DOM still contains the marker in an executable construct.
-                    if item.get("executed"):
-                        executed = True
-                    if not sink_name and item.get("sink"):
-                        sink_name = str(item["sink"])
-                    if not dom_path and item.get("dom_path"):
-                        dom_path = str(item["dom_path"])
-        if not channels:
-            return None
-        in_dom = "yes" if token in (data.get("html") or "") else "no"
-        if not dom_path and in_dom == "yes":
-            # The value is in the serialized DOM even if the instrumented sink
-            # that wrote it could not describe its node (e.g. document.write).
-            dom_path = ""
-        return {
-            "evidence": " | ".join(channels[:4]),
-            "executed": "yes" if executed else "no",
-            "verified": "yes" if verified else "no",
-            "in_dom": in_dom,
-            "sink": sink_name,
-            "dom_path": dom_path,
-        }
 
     async def submit_form(self, form_index: int, field_name: str, value: str) -> Dict[str, str]:
         async with self._lock:
@@ -644,10 +651,14 @@ class PlaywrightEngine:
     async def _on_dialog(self, dialog: Any) -> None:
         try:
             self._dialogs.append(str(dialog.message))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             _LOGGER.debug("could not record dialog message: %s", exc)
         try:
             await dialog.dismiss()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             _LOGGER.debug("could not dismiss dialog: %s", exc)
 
@@ -681,6 +692,8 @@ class PlaywrightEngine:
     async def start(self) -> bool:
         try:
             from playwright.async_api import async_playwright  # type: ignore[reportMissingImports]
+        except asyncio.CancelledError:
+            raise
         except Exception:
             self.console.warn(
                 "Playwright is not installed - use --browser firefox or install it "
@@ -697,6 +710,8 @@ class PlaywrightEngine:
 
         try:
             self._pw = await async_playwright().start()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.console.error(f"Could not start Playwright: {exc}")
             return False
@@ -715,6 +730,8 @@ class PlaywrightEngine:
             try:
                 self._browser = await self._pw.chromium.launch(**attempt)
                 break
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # try the next channel
                 last_error = exc
                 if first_error is None:
@@ -751,6 +768,8 @@ class PlaywrightEngine:
             self.page.set_default_timeout(self.page_timeout * 1000)
             self.page.on("dialog", lambda dialog: asyncio.create_task(self._on_dialog(dialog)))
             self.page.on("request", self._on_request)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.console.error(f"Playwright context failed: {exc}")
             await self.stop()
@@ -819,6 +838,8 @@ class PlaywrightEngine:
             try:
                 if resource is not None:
                     await resource.close()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 _LOGGER.debug("Playwright resource close failed: %s", exc)
         self._context = None
@@ -827,6 +848,8 @@ class PlaywrightEngine:
         if self._pw is not None:
             try:
                 await self._pw.stop()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 _LOGGER.debug("Playwright stop failed: %s", exc)
             self._pw = None
@@ -852,13 +875,19 @@ class PlaywrightEngine:
             try:
                 try:
                     await self.page.goto(url, wait_until="load", timeout=min(15000, self.page_timeout * 1000))
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     await self.page.goto(url, wait_until="domcontentloaded", timeout=self.page_timeout * 1000)
                 await self.page.wait_for_timeout(200)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 error = str(exc)
             try:
                 await self.page.evaluate(HOOK_JS)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 _LOGGER.debug("Playwright hook injection failed after load: %s", exc)
             return error
@@ -870,6 +899,8 @@ class PlaywrightEngine:
             data: Any = {}
             try:
                 data = await self.page.evaluate("() => {" + COLLECT_JS + "}")
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 data = {}
             if not isinstance(data, dict):
@@ -896,6 +927,8 @@ class PlaywrightEngine:
             data["request_details"] = list(self.observed_request_details)
             try:
                 data["html"] = (await self.page.content())[:200000]
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 data["html"] = ""
             return data
@@ -907,6 +940,8 @@ class PlaywrightEngine:
                 return None
             try:
                 return await self.page.evaluate(script, arg)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.console.debug(f"Browser evaluate failed: {exc}")
                 return None
@@ -915,7 +950,7 @@ class PlaywrightEngine:
         deadline = time.monotonic() + timeout
         while True:
             data = await self.collect()
-            hit = BrowserEngine._match(data, token)
+            hit = match_token(data, token)
             if hit:
                 return hit
             if time.monotonic() >= deadline:
@@ -970,11 +1005,15 @@ class PlaywrightEngine:
                 result["fill"] = str(
                     await self.page.evaluate(fill_js, {"index": form_index, "name": field_name, "value": value})
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 result["fill"] = f"error: {exc}"
             await asyncio.sleep(0.15)
             try:
                 result["submit"] = str(await self.page.evaluate(submit_js, form_index))
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 result["submit"] = f"error: {exc}"
             deadline = time.monotonic() + min(10.0, self.page_timeout)
@@ -982,11 +1021,15 @@ class PlaywrightEngine:
                 try:
                     if await self.page.evaluate("document.readyState") == "complete":
                         break
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     _LOGGER.debug("Playwright readyState probe failed after submit: %s", exc)
                 await asyncio.sleep(0.1)
             try:
                 await self.page.evaluate(HOOK_JS)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 _LOGGER.debug("Playwright hook re-injection failed after submit: %s", exc)
             return result
@@ -999,6 +1042,8 @@ class PlaywrightEngine:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
                 await self.page.screenshot(path=path, full_page=False)
                 return path
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 return ""
 
@@ -1008,7 +1053,13 @@ class BrowserPool:
 
     MAX_CONCURRENT_WORKERS = 8
 
-    def __init__(self, console: ConsoleLike, size: int, factory, recycle_after: int = 90):
+    def __init__(
+        self,
+        console: ConsoleLike,
+        size: int,
+        factory: Callable[[], BrowserLike],
+        recycle_after: int = 90,
+    ):
         self.console = console
         if size > self.MAX_CONCURRENT_WORKERS:
             self.console.debug(
@@ -1019,7 +1070,7 @@ class BrowserPool:
         self.size = max(1, size)
         self.factory = factory
         self.recycle_after = max(1, recycle_after)
-        self.engines: List[BrowserEngine] = []
+        self.engines: List[BrowserLike] = []
         self._queue: Optional[asyncio.Queue] = None
 
     async def start(self) -> int:
@@ -1038,7 +1089,7 @@ class BrowserPool:
         return len(self.engines)
 
     @asynccontextmanager
-    async def borrow(self):
+    async def borrow(self) -> AsyncIterator[BrowserLike]:
         if self._queue is None or not self.engines:
             raise RuntimeError("browser pool is not running")
         while True:
@@ -1051,24 +1102,15 @@ class BrowserPool:
                 if not self.engines:
                     raise RuntimeError("browser pool has no active engines") from None
                 continue
-        crashed = False
         try:
             yield engine
-        except Exception:
-            crashed = True
-            raise
         finally:
-            alive = True
-            if hasattr(engine, "is_alive"):
-                try:
-                    alive = bool(
-                        await asyncio.to_thread(engine.is_alive)
-                        if not inspect.iscoroutinefunction(engine.is_alive)
-                        else await engine.is_alive()
-                    )
-                except Exception:
-                    alive = False
-            elif crashed:
+            # ``BrowserLike`` guarantees a synchronous ``is_alive``.
+            try:
+                alive = await asyncio.to_thread(engine.is_alive)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
                 alive = False
 
             should_recycle = (engine.navigation_count >= self.recycle_after) or not alive
@@ -1094,13 +1136,13 @@ class BrowserPool:
                         self.engines.remove(engine)
                     engine = None
 
-            is_dead_driver = (
-                engine is not None and hasattr(engine, "driver") and engine.driver is None
+            # A driver or page that went away since the last lease cannot be
+            # handed out again; ``getattr`` keeps the check engine-agnostic.
+            dead = engine is not None and any(
+                hasattr(engine, attribute) and getattr(engine, attribute) is None
+                for attribute in ("driver", "page")
             )
-            is_dead_playwright = (
-                engine is not None and hasattr(engine, "page") and engine.page is None
-            )
-            if engine is not None and engine in self.engines and not (is_dead_driver or is_dead_playwright):
+            if engine is not None and engine in self.engines and not dead:
                 self._queue.put_nowait(engine)
 
     async def stop(self) -> None:

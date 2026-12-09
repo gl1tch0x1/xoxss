@@ -9,7 +9,7 @@ Detects XSS vulnerabilities in modern web components:
 """
 
 import re
-from typing import Dict, List, Set
+from typing import ClassVar, Dict, List, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -42,7 +42,7 @@ class WebComponentDetector:
 
     # Custom element patterns
     
-    CUSTOM_ELEMENT_PATTERNS = [
+    CUSTOM_ELEMENT_PATTERNS: ClassVar = [
         # --- Original ---
         r'customElements\.define\s*\(',
         r'@customElement',
@@ -97,7 +97,7 @@ class WebComponentDetector:
     # ================================================================
     # Shadow DOM patterns
     # ================================================================
-    SHADOW_DOM_PATTERNS = [
+    SHADOW_DOM_PATTERNS: ClassVar = [
         # --- Original ---
         r'attachShadow\s*\(',
         r'shadowRoot',
@@ -159,7 +159,7 @@ class WebComponentDetector:
     # ================================================================
     # Template patterns
     # ================================================================
-    TEMPLATE_PATTERNS = [
+    TEMPLATE_PATTERNS: ClassVar = [
         # --- Original ---
         r'<template\s+',
         r'content\s*=',
@@ -200,7 +200,7 @@ class WebComponentDetector:
     # ================================================================
     # Slot patterns
     # ================================================================
-    SLOT_PATTERNS = [
+    SLOT_PATTERNS: ClassVar = [
         # --- Original ---
         r'<slot\s+',
         r'slot\s*=',
@@ -236,7 +236,7 @@ class WebComponentDetector:
     # ================================================================
     # XSS sink patterns in web components
     # ================================================================
-    COMPONENT_SINK_PATTERNS = {
+    COMPONENT_SINK_PATTERNS: ClassVar = {
         # --- Original ---
         "innerHTML": r'\.innerHTML\s*=',
         "outerHTML": r'\.outerHTML\s*=',
@@ -313,7 +313,7 @@ class WebComponentDetector:
     # ================================================================
     # Web component lifecycle hooks
     # ================================================================
-    LIFECYCLE_HOOKS = [
+    LIFECYCLE_HOOKS: ClassVar = [
         # --- Original (reactions & observed attributes) ---
         "connectedCallback",
         "disconnectedCallback",
@@ -350,7 +350,7 @@ class WebComponentDetector:
     # ================================================================
     # XSS payloads for web components
     # ================================================================
-    COMPONENT_XSS_PAYLOADS = [
+    COMPONENT_XSS_PAYLOADS: ClassVar = [
         # --- Original (baseline DOM sinks) ---
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",

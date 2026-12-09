@@ -31,7 +31,7 @@ JS_ENDPOINT_PATTERNS = (
     re.compile(r"""["'`]((?:https?://|/|\./|\.\./)[^"'`\s<>]{1,500})["'`]""", re.I),
 )
 
-VULNERABLE_LIBS = {
+VULNERABLE_LIBS: dict[str, dict[str, tuple[str, str, str, str]]] = {
     "jquery": {
         "1.0.0": ("1.0.0", "1.12.4", "CVE-2019-11358", "high"),
         "2.0.0": ("2.0.0", "2.2.4", "CVE-2019-11358", "high"),

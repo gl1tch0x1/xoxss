@@ -10,20 +10,216 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Added
 - Release automation for building distributions, publishing packages, and creating GitHub releases from version tags.
 - Release documentation describing the versioning and publishing workflow.
-
-## [2.0.1] - 2026-11-21
-
-### Added
-- Hybrid evidence-based verification pipeline improvements, including CDP runtime hooks, AST/DFG slicing, framework sink suppression, context-aware mutation, and execution-oracle verification.
-- Extended recon, fuzzing, endpoint discovery, and detection coverage across JavaScript intelligence, path/parameter wordlists, payloads, and sink tracking.
-- Additional analysis modules and scan-pipeline integration for broader XSS and client-side security coverage.
+- **Optional distributed response cache.** New `xoxss/core/cache.py` adds a `CacheBackend` protocol, an in-process `MemoryCache` (bounded TTL + LRU) and a lazy `RedisCache` backend with a process-local fallback on any failure; the HTTP engine serialises cached responses (1 MiB value cap) and honours `--cache-url` / `XOXSS_CACHE_URL`, `--cache-ttl S`, `--cache-size N` (package extra `xoxss[redis]`).
+- **Performance profiling.** New `--profile-run` / `--profile-out FILE` CLI flags run the selected mode under `cProfile`, write stats and print the top functions (default output `xoxss-profile.prof`).
+- **Structured detector failure logs.** Detector failures now capture a bounded stack trace (`MAX_TRACEBACK_LENGTH`) and emit a structured log record via `xoxss.core.diagnostics` (`DetectorFailure.to_debug_dict`, `trace` field).
+- **MkDocs documentation.** Added `mkdocs.yml`, `docs/index.md`, `docs/ARCHITECTURE.md` (component map, scan lifecycle, failure isolation and cache flow diagrams) and `docs/api.md` (generated API reference pages).
+- **Planner-authoritative scheduling (Stage 3.3.4).** New `CandidateScheduler` (`xoxss/scan/differential.py`) is the execution-order authority for injection-point investigations: explainable priority ordering (priority, score, source rank), duplicate suppression, per-endpoint/per-parameter investigation caps (`--max-investigations-per-endpoint`, `--max-investigations-per-parameter`), anti-starvation rotation (`--max-consecutive-per-endpoint`), and deferrals that persist across resume — transient (budget/low-signal) deferrals re-queue while cap deferrals keep their restored counters. Every decision is emitted as a hash-chained `candidate.*` event with its reason; the planner yields scheduling actions only, never a vulnerability verdict. `--no-planner` restores the legacy investigate-everything path for A/B comparison on identical fixtures and budgets.
+- **Context-aware test plans.** New `xoxss/scan/test_plan.py` maps the observed reflection context to the minimal justified test set (char matrix, polyglot, dangling markup, DOM insertion, URL scheme, script execution, stored follow-up) with a recorded reason per plan; inert reflections (JSON, comments, escaped output) receive no payload corpus and no browser check. Plans gate execution, are persisted for resume, and are reported in the JSON `planner.test_plans` block.
+- **Hard scan budgets, browser leases and a scan-wide deadline.** New `xoxss/core/budget.py` ledger enforced inside `HttpEngine` for every outbound request (`test_id`/`point_key`/`confirmation` correlated on injection, baseline, stored, header, cookie, JSONP and CRLF probes): `--max-requests`, `--max-requests-per-host`, `--max-requests-per-point`, `--reserve-for-confirmation`, `--max-oob-polls`, `--max-response-bytes`. Browser verification (`--max-browser-seconds`) reserves a lease before launch — capped so concurrent jobs cannot jointly overshoot — and settles by measured monotonic elapsed time on success, timeout, crash and cancellation. `--max-wall-seconds` is a monotonic scan-wide deadline propagated to HTTP, browser, OOB and workers; runs end with an explicit outcome (`completed`, `deadline_exceeded`, `budget_exhausted`, `cancelled`) and preserve partial evidence.
+- **Baseline lifecycle hardening.** Differential baselines are keyed on hashed identity fingerprints (method, URL, parameter, auth profile, session, headers, content type, body shape — never plaintext secrets), expire by age (`--baseline-max-age`), invalidate on auth/session/header change, and persist across resume. Auto-capture stays GET-only: state-changing requests are never replayed, so non-GET comparisons remain inconclusive rather than silently equal.
+- **Benchmark corpus expansion with ground truth.** Corpus grew to 33 cases (URL-attribute, SVG, comment/textarea/data-attribute inert controls, safe `textContent` sink, volatile-template negatives, API→DOM, delayed/framework DOM, duplicate-discovery self-link, per-case-capped multi-parameter endpoint) with a machine-readable manifest (`benchmarks/ground_truth.json`: expected outcome, vulnerable/not-vulnerable classification, rationale) validated by the runner before execution (exit 2 on mismatch). The runner records per-case planner metrics (candidates, investigated, deferred reasons, duplicates, requests per candidate), passes budget flags through to both planner modes, and supports `--legacy-ref REF` — the genuine historical build extracted read-only via `git archive` — for honest before/after comparison (HEAD: 29/33, TP=20 FP=1; current: 33/33, FP=0).
 
 ### Changed
-- Hardened stored-XSS verification and surfaced static leads as explicit low-confidence findings where runtime execution is not confirmed.
-- Improved report filtering and delivery of analyzer-generated candidates through the scanning pipeline.
+- **Browser confirmation is driven through protocols, so it is testable without a driver.** The scan coordinator now talks to `BrowserLike`/`BrowserPoolLike` (`xoxss/core/protocols.py`) instead of the Selenium and Playwright classes, and the marker matcher is a module-level function (`browser.match_token`) rather than a `BrowserEngine` staticmethod. `validate_execution`, `confirm_in_browser` and the stored-XSS path are covered end to end against a scripted engine, alongside new tests that make the tree-sitter fallback, the enhanced DFG slice and LLM triage actually raise and assert each failure reaches that run's ledger.
+- The changelog is now maintained in one file. The detailed history that used to live in `docs/CHANGELOG.md` has been merged here, and `docs/CHANGELOG.md` now points at this file.
+- **Hypothesis property tests and coverage ratchet.** Added `tests/test_properties.py` plus a coverage-boost suite covering cache round-trips, context mutator, payload grammar and rate limiting; the coverage gate remains a ratchet (currently satisfied at the measured baseline).
+- **Additional coverage suite.** Added tests for path-vector injection, the special-character reflection matrix, parameter-risk/URL helpers and other low-coverage helpers; total coverage rose to the current measured baseline and the ratchet was lowered to the enforced floor.
+- **Reports surface planner state.** JSON reports gained a top-level `planner` block (`enabled`, scan `outcome`, scheduler stats including deferred reasons and duplicates, `test_plans`); HTML reports add planner outcome/deferred cards and a Planner section, and Markdown reports a matching section. Existing finding evidence gates are unchanged: `confirmed` still requires execution evidence, and unverified reflections are downgraded to `needs_review` rather than silently confirmed.
+- **Repo-wide lint/type cleanliness.** `ruff check` and `pyright` now pass over the whole tree (44 pre-existing findings fixed: dead/duplicate imports, `setattr`→attribute access in the finding state machine, mid-file imports hoisted, plus a `requeue_deferred` signature widened to `Iterable[str]`).
+
+### Fixed
+- **Dangling-markup probing no longer preempts the payload corpus.** The probe ran before the corpus and returned on its first successful capture, so any page with markup after the injection point reported `Dangling Markup Injection` and never tested a payload: a textbook reflected XSS was reported as attribute capture, at `high` instead of `confirmed`, and `--fail-on confirmed` could not fire. Dangling markup is now a fallback that runs only when the corpus and the HTTP-evidence pass recorded no `high` finding. The AI fallback is likewise skipped when deterministic evidence already exists, and findings now report the *injection point's* reflection context rather than the payload's own context. Covered by a new benchmark case (`reflected-html-text-trailing-markup`, which requires a `Reflected XSS` finding rather than merely a strong one) and by `tests/test_point_flow.py`, which pins the whole evidence ladder.
+- **A browser failure while confirming stored XSS is now recorded.** A driver error on the stored-XSS path was logged at debug level only, so a crashed browser read as "execution not observed"; it is now a `stored_browser` entry in the run's detector ledger.
+- **The wall-clock deadline now bounds every network phase, not just the attack loop.** Previously only `_scan_urls` ran under `asyncio.wait_for`, while WAF fingerprinting and URL preparation fetched unbounded *before* the guarded section — on a slow target a 0.4s budget still took 1.62s. `run()` now wraps WAF detection, pool/OOB startup, URL preparation and scanning in one helper under a single monotonic deadline, and a mid-flight cancellation test (1.5s fixture endpoint) pins the behaviour.
+- **Escaped delimiters inside JavaScript strings are no longer graded executable.** Two precision bugs, found by brute-forcing the reflection analysis against the inert `textContent` benchmark fixture (1200/14800 payload×token combinations initially graded executable on a page that cannot execute): (1) survival analysis decoded only HTML entities, so a `\"` in a JSON-embedded string counted as a raw quote — it now decodes backslash/`\uXXXX` escapes as *encoded* when the marker sits in a JS/JSON string; (2) script-context detection counted each delimiter's parity independently and checked backticks first, misclassifying a backtick inside `"…"` as a template literal — replaced with an escape- and comment-aware left-to-right scan reporting the region actually open at the sink, plus a delimiter-scan fallback if full detection raises. Delimiter-aware executability (`ReflectionInfo.js_string_quote`) requires the enclosing quote (or a raw `<`) to break out of a JS string. The historical build carries both bugs (FP on the negative control); the current build passes the full corpus with FP=0.
+
+### Security
+- **Payload sanitising now covers every loading attribute, not just a host denylist.** `src`, `action`, `formaction` and `poster` URLs pointing at any third-party host are rewritten to the reserved `xoxss.invalid` domain, so a corpus entry can no longer make the target's browser fetch remote code during verification. Previously 92 of the 6,987 bundled LazyXss entries still referenced arbitrary hosts (for example `<script src=http://xss.com/xss.js>`). XML namespace declarations (`xmlns`) and `xlink:href` are preserved verbatim so SVG payloads keep their executable shape.
+
+## [2.1.1] - 2026-11-21
+
+### Added
+
+- **Standalone binaries in releases**: the Release workflow now builds
+  single-file PyInstaller executables for Windows x86_64, Linux x86_64 and
+  macOS (arm64 + x86_64) via `packaging/xoxss.spec` and attaches them to the
+  GitHub Release alongside the sdist/wheel. Binaries bundle core
+  dependencies only; optional extras degrade gracefully.
+
+## [2.1.0] - 2026-11-21
+
+### Added
+
+- Hybrid evidence-based verification pipeline improvements, including CDP
+  runtime hooks, AST/DFG slicing, framework sink suppression, context-aware
+  mutation, and execution-oracle verification.
+- Extended recon, fuzzing, endpoint discovery, and detection coverage across
+  JavaScript intelligence, path/parameter wordlists, payloads, and sink
+  tracking.
+- Additional analysis modules and scan-pipeline integration for broader XSS
+  and client-side security coverage.
+- **Dangling markup injection detection** (`xoxss/analysis/dangling.py`). A
+  browser-shaped tag/attribute tokenizer walks the injected tag the way an
+  HTML5 parser does (quoted values swallow `>` and `<`; an unclosed quote runs
+  to end of document), then reports how much server-generated markup the
+  attribute captured. Probes point at a same-page `#token` fragment, so a scan
+  never exfiltrates data to a third party; the finding explains how to swap the
+  fragment for an attacker URL. Enabled by default
+  (`--no-dangling-markup` disables), reported as `Dangling Markup Injection`
+  with `HIGH` confidence and a captured-length/preview evidence line.
+- **HTTP response splitting / CRLF header injection probes**
+  (`xoxss/detection/header_injection.py`). Redirect-like parameters are probed
+  first with `\r\n`, bare `\n` and obsolete-fold variants; a finding requires
+  the injected header to be *parsed as a header* by the HTTP client, not merely
+  echoed inside an existing value. `--no-header-injection` disables,
+  `--header-injection-limit` and `--header-injection-budget` bound the work.
+- **CSP3 semantics**: `script-src` falls back to `default-src` correctly,
+  `'strict-dynamic'` with a nonce/hash suppresses the `unsafe-inline` false
+  positive, short nonces are reported as guessable, `base-uri` absence is a
+  `HIGH` issue with a bypass, and `object-src`/`unsafe-eval`/`base-uri` bypass
+  gating is directive-aware. Enforcement and `Content-Security-Policy-Report-Only`
+  policies are both analyzed.
+- **Modern DOM sinks/sources**: `setHTMLUnsafe`, `Element.setHTML`,
+  `parseHTMLUnsafe`, `createContextualFragment`, `parseFromString`,
+  `execCommand('insertHTML')`, `importScripts`, `Worker`, `window.open`,
+  `setAttribute` attribute sinks, plus `URLSearchParams`, `location.ancestorOrigins`,
+  `messageEvent.data`, `caches`, `indexedDB` and `dataset` sources.
+- `tests/test_dangling.py`, `tests/test_header_injection.py`,
+  `tests/test_dom_sinks.py`; CSP tests extended for the new semantics.
+- `tests/test_god_mode.py`: supremacy assertions for every capability flag,
+  budget ceilings, `--no-*` opt-outs, browser/AI degradation, and a drift test
+  that fails when a new capability flag is added without a god-mode decision.
+- Stats/summary/report rows: "Dangling markup", "Response splitting" and
+  "Redirects blocked" counters (also serialized through `stats` in JSON).
+- **Extended surface analyzers wired into the scan pipeline**
+  (`--extended-analysis`, on by default; `--no-extended-analysis` disables).
+  Template injection, HTTP parameter pollution, cookie-based XSS, WASM,
+  web-component and clipboard detectors now run against the already-fetched
+  landing page — no extra requests — and emit deduplicated low-confidence
+  leads with explicit "not runtime verified" rationales. HPP "injection"
+  results are suppressed unless duplicate parameters are actually present
+  in the scanned URL.
+- **CST taint analysis** alongside the AST pass when tree-sitter is
+  installed, sharing the taint-flow dedupe/cap path (`source="cst"`).
+- **Stored-XSS hardening**: candidate URLs carrying the token/payload are
+  rejected (request reflection is not persistence), and hits are re-fetched
+  once to record whether the executable reflection is stable. New
+  `--stored-alt-session COOKIE_HEADER` re-checks hits under a second
+  identity for cross-session stored XSS evidence.
+- **mXSS and prototype-pollution detections now produce findings**
+  (low-confidence static leads) instead of console-only lists, and mXSS
+  payloads are delivered through HTML-body reflection points on flagged
+  pages with per-attempt tokens so browser confirmation still applies.
+- **DOM-clobbering payload delivery**: clobberable window properties are
+  collected per page and clobbering payloads are injected through
+  html-context reflections; clobbering matches emit low-confidence findings.
+- **`--min-confidence LEVEL`** filters findings at the report boundary
+  (JSON/Markdown/HTML/SARIF/compliance/collaboration) without affecting
+  collection, stats or `--fail-on` exit codes.
+- **Recon/fuzzing expansion**: ~800 directory words, ~180 fuzz extensions,
+  ~850 parameter names; JS intelligence now extracts EventSource,
+  sendBeacon, dynamic import, Worker, service-worker and JSONP endpoints
+  plus manifest/prefetch/form-action/meta-refresh/base-href resources, and
+  ~87 curated credential patterns (values masked in reports by default).
+  `expand_paths` ordering fixed so extension coverage is not starved by
+  wordlist size.
+
+### Changed
+
+- `--god` / `--yolo` is now the supreme preset.  It enables every capability,
+  including CSP-bypass automation, enhanced sinks, storage XSS, service-worker
+  analysis, framework bypasses, active WebSocket frames, DOM source probes,
+  per-character probes, dangling markup, CRLF probing, HTTP/2 and the hybrid
+  CDP + AST/DFG pipeline, and raises budgets to depth 8 / 5000 URLs / 100 JS
+  files, 24 payloads per point, 64 bypass shapes, 1000 CRLF probes, a
+  1500-request fuzz budget, and 32 workers × 48 concurrent requests.
+  Explicit flags and `--no-*` opt-outs still win, and safety switches
+  (`--insecure`, `--allow-scheme-downgrade`, `--show-secrets`,
+  `--fail-on-findings`) are never flipped.  AI fallback activates only when a
+  key is actually configured; browser-only stages only with a usable browser.
+- `--service-worker` now gates service-worker analysis instead of being a
+  no-op flag: it is on by default (matching the previous unconditional
+  behaviour) and `--no-service-worker` turns it off.
+- `--ai` accepts `--no-ai` so the LLM fallback can be forced off, including
+  under `--god`.
+- `--subdomains`, `--passive-urls`, `--openapi`, `--mine-params` and
+  `--external-tools` accept `--no-*` opt-outs, so every automatic god-mode
+  stage can be pinned off without dropping the preset.
+- `ScanConfig` exposes analyser toggles that were CLI-only
+  (`csp_bypass`, `enhanced_sinks`, `storage_xss`, `service_worker`,
+  `framework_bypass`, `graphql_xss`, `browser_discovery`, `spa_crawl`).
+- Hardened stored-XSS verification and surfaced static leads as explicit
+  low-confidence findings where runtime execution is not confirmed.
+- Improved report filtering and delivery of analyzer-generated candidates
+  through the scanning pipeline.
 
 ### Notes
+
 - For a detailed commit-by-commit history, see the repository's Git history.
 
-[Unreleased]: https://github.com/gl1tch0x1/xoxss/compare/v2.0.1...HEAD
+## [2.0.1] - 2026-11-16
+
+### Added
+
+- `tests/` unit and integration suite (144 tests): helpers, encoder registry,
+  context detection, reflection scoring, WAF fingerprinting, finding identity,
+  CLI parsing, report writers, payload catalog, version contract, `HttpEngine`
+  transport behaviour (retry, redirect scoping, truncation, cache) and the CLI
+  application layer.
+- `xoxss/py.typed` (PEP 561 inline types).
+- `.github/workflows/security.yml` (CodeQL + `pip-audit`) and
+  `.github/dependabot.yml`.
+- `xoxss/app.py`: CLI application layer (argument handling, profiles, mode
+  dispatch) split out of `xoxss/scanner.py`.
+- README/CONTRIBUTING: unit-test instructions and updated project tree.
+
+### Changed
+
+- `--ast-analysis` is now a real toggle.  AST taint analysis defaults to on and
+  `--no-ast-analysis` disables it; the flag previously existed in the CLI but
+  was never read by the scanner.
+- `tests/` is no longer gitignored, and CI runs pytest with coverage plus the
+  DOM-guard and hybrid-pipeline suites on Python 3.9–3.14 (and Windows).
+- `requirements.txt` installs the project (`-e .`) instead of duplicating a
+  dependency list that could drift.
+- Coverage now has a floor (`fail_under = 26`, measured 28%) so it cannot
+  silently regress.
+- Report writer tests exercise JSON, Markdown, SARIF and HTML escaping.
+
+### Fixed
+
+- `--interactsh` no longer raises `TypeError` (the client was constructed
+  without its required console argument).
+- Optional payload families (polyglot/obfuscated/evasion) are additive instead
+  of being truncated away whenever a context already had the requested count.
+- `entity_encoded` no longer reports a false negative when wrapper markup such
+  as `<div>` surrounds entity-encoded output.
+- Encoders now preserve the empty-string contract instead of emitting
+  `eval(atob(''))` scaffolding for empty input.
+- Analyzer import fallbacks in `scanner.py` sat in the AI import handler, so a
+  failed AI import silently disabled CSP/GraphQL/enhanced-sink/storage/framework
+  analyzers.  They now live in the recon/analysis guard.
+- SARIF reports use the package version instead of a hardcoded literal.
+- Selenium/Playwright cleanup failures are logged at debug level instead of
+  being swallowed by bare `pass` blocks.
+
+### Removed
+
+- Unused `xoxss/core/playwright_engine.py` shim.
+- Dead `ContextType` members (`URL_PATH`, `URL_QUERY`, `URL_FRAGMENT`,
+  `DATA_URI`, `SVG_DATA`, `MATHML`, `TEMPLATE_LITERAL`), the unused
+  `CONTEXT_PATTERNS` table, `generate_catalog_payloads()` and
+  `_CATALOG_PAYLOAD_CONTEXT`.
+
+## [2.0.0]
+
+Baseline release: evidence-first, context-aware XSS scanner with HTTP probing,
+browser confirmation, DOM taint analysis, out-of-band verification and the
+bundled 440-vector payload catalog.
+
+[Unreleased]: https://github.com/gl1tch0x1/xoxss/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/gl1tch0x1/xoxss/releases/tag/v2.1.1
+[2.1.0]: https://github.com/gl1tch0x1/xoxss/releases/tag/v2.1.0
 [2.0.1]: https://github.com/gl1tch0x1/xoxss/releases/tag/v2.0.1
+[2.0.0]: https://github.com/gl1tch0x1/xoxss/releases/tag/v2.0.0

@@ -84,9 +84,10 @@ class SurfaceInventory:
 
         for url in getattr(scanner, "endpoints", set()) or ():
             add_url(url)
-        for url in getattr(scanner, "state", None).scanned if getattr(scanner, "state", None) else ():
+        state = getattr(scanner, "state", None)
+        for url in (state.scanned if state is not None else ()) or ():
             add_url(url)
-        extra = getattr(getattr(scanner, "state", None), "extra", {}) or {}
+        extra = (getattr(state, "extra", {}) or {}) if state is not None else {}
         for url in extra.get("discovered", []) or ():
             add_url(url)
 

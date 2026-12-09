@@ -133,6 +133,13 @@ dmypy.json
 *.state
 *.state.bak
 
+# Local research material (scraped third-party sources and fetch scripts;
+# reference only — never deployed)
+research/
+
+# Test evidence artifacts
+.tmp_test_evidence/
+
 # Generated reports and evidence (repo-root output dir only; xoxss/reports/ is source)
 /reports/
 *.jsonl

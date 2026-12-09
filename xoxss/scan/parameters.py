@@ -269,7 +269,7 @@ class ParameterHarvester:
                         rows.append(str(item.get("original") or item.get("url") or ""))
                     elif isinstance(item, str):
                         rows.append(item)
-            except Exception:
+            except json.JSONDecodeError:
                 rows.extend(stripped.splitlines())
         else:
             rows.extend(stripped.splitlines())
@@ -318,7 +318,7 @@ class ParameterHarvester:
                     self.http.get(url, allow_redirects=True, cache=False),
                     timeout=self.timeout,
                 )
-            except Exception as exc:
+            except (asyncio.TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 errors.append(str(exc)[:160])
                 continue
             if getattr(response, "error", None):
@@ -468,13 +468,13 @@ class ReflectionProbe:
         if data:
             try:
                 json_body = json.loads(data)
-            except Exception:
+            except json.JSONDecodeError:
                 json_body = None
             if isinstance(json_body, dict):
                 return await self._probe_json_batches(candidates, json_body)
             try:
                 post_pairs = parse_qsl(data, keep_blank_values=True)
-            except Exception:
+            except ValueError:
                 post_pairs = None
             if post_pairs:
                 return await self._probe_form_batches(candidates, post_pairs)
@@ -554,6 +554,43 @@ class ReflectionProbe:
             node = node[segment]
         node[path[-1]] = value
 
+    def _baseline_state(
+        self, baselines: Sequence[Any], markers: Sequence[str]
+    ) -> Tuple[Optional[float], bool]:
+        """Compare two control responses to decide whether the page is dynamic."""
+        similarity: Optional[float] = None
+        dynamic = len(baselines) < 2
+        if len(baselines) == 2:
+            first = self._normalized_body(
+                str(getattr(baselines[0], "text", "") or ""), markers
+            )
+            second = self._normalized_body(
+                str(getattr(baselines[1], "text", "") or ""), markers
+            )
+            similarity = SequenceMatcher(None, first, second, autojunk=True).ratio()
+            dynamic = (
+                getattr(baselines[0], "status", 0)
+                != getattr(baselines[1], "status", 0)
+                or similarity < 0.985
+            )
+        return similarity, dynamic
+
+    def _marker_context(
+        self, item: ParameterCandidate, text: str, marker: str, index: int
+    ) -> str:
+        """Attach detection context to a reflected candidate; return evidence tail."""
+        try:
+            analysis = self.detector.detect_context(text, index, marker)
+            item.context = analysis.context_type.name.lower()
+            return (
+                f", context {item.context}, "
+                f"confidence {analysis.confidence:.2f}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ""
+
     async def _probe_json_batches(
         self, candidates: Sequence[ParameterCandidate], document: Dict[str, Any]
     ) -> List[ParameterCandidate]:
@@ -574,122 +611,170 @@ class ReflectionProbe:
             group["candidates"][candidate.name] = candidate
 
         semaphore = asyncio.Semaphore(self.concurrency)
-
-        async def probe_group(group: Dict[str, Any]) -> None:
-            url = str(group["url"])
-            by_name: Dict[str, ParameterCandidate] = group["candidates"]
-            baselines: List[Any] = []
-            async with semaphore:
-                for _ in range(2):
-                    # Preserve the application's JSON schema during controls;
-                    # changing a field or injecting an unknown key would skew
-                    # the response-delta baseline we are trying to measure.
-                    try:
-                        response = await self.http.post(
-                            url,
-                            json_body=copy.deepcopy(document),
-                            headers={"Content-Type": "application/json"},
-                            allow_redirects=False,
-                        )
-                    except Exception:
-                        continue
-                    if not getattr(response, "error", None):
-                        baselines.append(response)
-                baseline_similarity: Optional[float] = None
-                baseline_dynamic = len(baselines) < 2
-                if len(baselines) == 2:
-                    first = self._normalized_body(str(getattr(baselines[0], "text", "") or ""), [])
-                    second = self._normalized_body(str(getattr(baselines[1], "text", "") or ""), [])
-                    baseline_similarity = SequenceMatcher(None, first, second, autojunk=True).ratio()
-                    baseline_dynamic = (
-                        getattr(baselines[0], "status", 0) != getattr(baselines[1], "status", 0)
-                        or baseline_similarity < 0.985
-                    )
-                for candidate in by_name.values():
-                    candidate.baseline_similarity = baseline_similarity
-                    candidate.baseline_dynamic = baseline_dynamic
-                    candidate.method = "POST"
-                    candidate.probe_url = url
-
-                async def probe_bucket(bucket: Sequence[ParameterCandidate]) -> None:
-                    if not bucket:
-                        return
-                    markers = {item.name: self._new_marker() for item in bucket}
-                    body = copy.deepcopy(document)
-                    for name, marker in markers.items():
-                        self._set_json_path(body, paths[name], marker)
-                    try:
-                        response = await self.http.post(
-                            url,
-                            json_body=body,
-                            headers={"Content-Type": "application/json"},
-                            allow_redirects=False,
-                        )
-                    except Exception as exc:
-                        for item in bucket:
-                            item.evidence = f"batched JSON request failed: {str(exc)[:240]}"
-                        return
-                    if getattr(response, "error", None):
-                        for item in bucket:
-                            item.evidence = f"batched JSON request failed: {str(response.error)[:240]}"
-                        return
-                    text = str(getattr(response, "text", "") or "")
-                    remaining: List[ParameterCandidate] = []
-                    reflected_names: Set[str] = set()
-                    for item in bucket:
-                        marker = markers[item.name]
-                        item.status = int(getattr(response, "status", 0) or 0)
-                        if marker in text:
-                            reflected_names.add(item.name)
-                            item.marker = marker
-                            item.reflected = True
-                            index = text.find(marker)
-                            try:
-                                analysis = self.detector.detect_context(text, index, marker)
-                                item.context = analysis.context_type.name.lower()
-                                context = f", context {item.context}, confidence {analysis.confidence:.2f}"
-                            except Exception:
-                                context = ""
-                            item.evidence = f"unique JSON batch marker reflected (HTTP {item.status}{context})"
-                        else:
-                            remaining.append(item)
-                    if not remaining:
-                        return
-                    if reflected_names:
-                        for item in remaining:
-                            item.evidence = "no unique marker reflection in this JSON batch; other properties reflected"
-                        return
-                    if self._response_changed(response, baselines, list(markers.values()), baseline_dynamic):
-                        if len(remaining) > 1:
-                            midpoint = len(remaining) // 2
-                            await probe_bucket(remaining[:midpoint])
-                            await probe_bucket(remaining[midpoint:])
-                        else:
-                            remaining[0].evidence = (
-                                f"JSON property changed the response without reflecting its marker "
-                                f"(HTTP {remaining[0].status})"
-                            )
-                    else:
-                        for item in remaining:
-                            item.evidence = f"JSON marker not reflected; no response delta (HTTP {item.status})"
-
-                ordered = sorted(by_name.values(), key=lambda item: (item.risk != "high", item.name))
-                for offset in range(0, len(ordered), self.batch_size):
-                    await probe_bucket(ordered[offset:offset + self.batch_size])
-
         results = await asyncio.gather(
-            *(probe_group(group) for group in groups.values()), return_exceptions=True
+            *(
+                self._probe_json_group(group, semaphore, document, paths)
+                for group in groups.values()
+            ),
+            return_exceptions=True,
         )
         for group, result in zip(groups.values(), results):
             if isinstance(result, Exception):
-                self.console.warn(f"JSON parameter batch failed for {group['url']}: {str(result)[:200]}")
+                self.console.warn(
+                    f"JSON parameter batch failed for {group['url']}: {str(result)[:200]}"
+                )
         reflected = sum(candidate.reflected for candidate in candidates)
         if candidates:
             self.console.info(
-                f"Batched JSON reflection probe: {reflected}/{len(candidates)} reflecting property(s)",
+                f"Batched JSON reflection probe: {reflected}/{len(candidates)} "
+                "reflecting property(s)",
                 important=False,
             )
         return list(candidates)
+
+    async def _probe_json_group(
+        self,
+        group: Dict[str, Any],
+        semaphore: asyncio.Semaphore,
+        document: Dict[str, Any],
+        paths: Dict[str, Tuple[Any, ...]],
+    ) -> None:
+        url = str(group["url"])
+        by_name: Dict[str, ParameterCandidate] = group["candidates"]
+        baselines: List[Any] = []
+        async with semaphore:
+            for _ in range(2):
+                # Preserve the application's JSON schema during controls;
+                # changing a field or injecting an unknown key would skew
+                # the response-delta baseline we are trying to measure.
+                try:
+                    response = await self.http.post(
+                        url,
+                        json_body=copy.deepcopy(document),
+                        headers={"Content-Type": "application/json"},
+                        allow_redirects=False,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+                if not getattr(response, "error", None):
+                    baselines.append(response)
+            baseline_similarity, baseline_dynamic = self._baseline_state(
+                baselines, []
+            )
+            for candidate in by_name.values():
+                candidate.baseline_similarity = baseline_similarity
+                candidate.baseline_dynamic = baseline_dynamic
+                candidate.method = "POST"
+                candidate.probe_url = url
+
+            ordered = sorted(
+                by_name.values(), key=lambda item: (item.risk != "high", item.name)
+            )
+            for offset in range(0, len(ordered), self.batch_size):
+                await self._probe_json_bucket(
+                    ordered[offset : offset + self.batch_size],
+                    url,
+                    document,
+                    paths,
+                    baselines,
+                    baseline_dynamic,
+                )
+
+    async def _probe_json_bucket(
+        self,
+        bucket: Sequence[ParameterCandidate],
+        url: str,
+        document: Dict[str, Any],
+        paths: Dict[str, Tuple[Any, ...]],
+        baselines: Sequence[Any],
+        baseline_dynamic: bool,
+    ) -> None:
+        if not bucket:
+            return
+        markers = {item.name: self._new_marker() for item in bucket}
+        body = copy.deepcopy(document)
+        for name, marker in markers.items():
+            self._set_json_path(body, paths[name], marker)
+        try:
+            response = await self.http.post(
+                url,
+                json_body=body,
+                headers={"Content-Type": "application/json"},
+                allow_redirects=False,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for item in bucket:
+                item.evidence = f"batched JSON request failed: {str(exc)[:240]}"
+            return
+        if getattr(response, "error", None):
+            for item in bucket:
+                item.evidence = (
+                    f"batched JSON request failed: {str(response.error)[:240]}"
+                )
+            return
+        text = str(getattr(response, "text", "") or "")
+        remaining: List[ParameterCandidate] = []
+        reflected_names: Set[str] = set()
+        for item in bucket:
+            marker = markers[item.name]
+            item.status = int(getattr(response, "status", 0) or 0)
+            if marker in text:
+                reflected_names.add(item.name)
+                item.marker = marker
+                item.reflected = True
+                index = text.find(marker)
+                context = self._marker_context(item, text, marker, index)
+                item.evidence = (
+                    f"unique JSON batch marker reflected "
+                    f"(HTTP {item.status}{context})"
+                )
+            else:
+                remaining.append(item)
+        if not remaining:
+            return
+        if reflected_names:
+            for item in remaining:
+                item.evidence = (
+                    "no unique marker reflection in this JSON batch; "
+                    "other properties reflected"
+                )
+            return
+        if self._response_changed(
+            response, baselines, list(markers.values()), baseline_dynamic
+        ):
+            if len(remaining) > 1:
+                midpoint = len(remaining) // 2
+                await self._probe_json_bucket(
+                    remaining[:midpoint],
+                    url,
+                    document,
+                    paths,
+                    baselines,
+                    baseline_dynamic,
+                )
+                await self._probe_json_bucket(
+                    remaining[midpoint:],
+                    url,
+                    document,
+                    paths,
+                    baselines,
+                    baseline_dynamic,
+                )
+            else:
+                remaining[0].evidence = (
+                    "JSON property changed the response without reflecting its "
+                    f"marker (HTTP {remaining[0].status})"
+                )
+        else:
+            for item in remaining:
+                item.evidence = (
+                    f"JSON marker not reflected; no response delta "
+                    f"(HTTP {item.status})"
+                )
 
     async def _probe_form_batches(
         self, candidates: Sequence[ParameterCandidate], post_pairs: Sequence[Tuple[str, str]]
@@ -715,115 +800,156 @@ class ReflectionProbe:
 
         semaphore = asyncio.Semaphore(self.concurrency)
         base_body = dict(post_pairs)
-
-        async def probe_group(group: Dict[str, Any]) -> None:
-            url = str(group["url"])
-            by_name: Dict[str, ParameterCandidate] = group["candidates"]
-            baselines: List[Any] = []
-            async with semaphore:
-                for _ in range(2):
-                    try:
-                        response = await self.http.post(
-                            url, data=dict(base_body), allow_redirects=False,
-                        )
-                    except Exception:
-                        continue
-                    if not getattr(response, "error", None):
-                        baselines.append(response)
-
-                baseline_similarity: Optional[float] = None
-                baseline_dynamic = len(baselines) < 2
-                if len(baselines) == 2:
-                    first = self._normalized_body(str(getattr(baselines[0], "text", "") or ""), [])
-                    second = self._normalized_body(str(getattr(baselines[1], "text", "") or ""), [])
-                    baseline_similarity = SequenceMatcher(None, first, second, autojunk=True).ratio()
-                    baseline_dynamic = (
-                        getattr(baselines[0], "status", 0) != getattr(baselines[1], "status", 0)
-                        or baseline_similarity < 0.985
-                    )
-                for candidate in by_name.values():
-                    candidate.baseline_similarity = baseline_similarity
-                    candidate.baseline_dynamic = baseline_dynamic
-                    candidate.method = "POST"
-                    candidate.probe_url = url
-
-                async def probe_bucket(bucket: Sequence[ParameterCandidate]) -> None:
-                    if not bucket:
-                        return
-                    markers = {item.name: self._new_marker() for item in bucket}
-                    body = dict(base_body)
-                    body.update(markers)
-                    try:
-                        response = await self.http.post(
-                            url, data=body, allow_redirects=False,
-                        )
-                    except Exception as exc:
-                        for item in bucket:
-                            item.evidence = f"batched form request failed: {str(exc)[:240]}"
-                        return
-                    if getattr(response, "error", None):
-                        for item in bucket:
-                            item.evidence = f"batched form request failed: {str(response.error)[:240]}"
-                        return
-
-                    text = str(getattr(response, "text", "") or "")
-                    remaining: List[ParameterCandidate] = []
-                    reflected_names: Set[str] = set()
-                    for item in bucket:
-                        item.status = int(getattr(response, "status", 0) or 0)
-                        marker = markers[item.name]
-                        if marker in text:
-                            reflected_names.add(item.name)
-                            item.marker = marker
-                            item.reflected = True
-                            index = text.find(marker)
-                            try:
-                                analysis = self.detector.detect_context(text, index, marker)
-                                item.context = analysis.context_type.name.lower()
-                                context = f", context {item.context}, confidence {analysis.confidence:.2f}"
-                            except Exception:
-                                context = ""
-                            item.evidence = f"unique form batch marker reflected (HTTP {item.status}{context})"
-                        else:
-                            remaining.append(item)
-
-                    if not remaining:
-                        return
-                    if reflected_names:
-                        for item in remaining:
-                            item.evidence = "no unique marker reflection in this form batch; other fields reflected"
-                        return
-                    if self._response_changed(response, baselines, list(markers.values()), baseline_dynamic):
-                        if len(remaining) > 1:
-                            midpoint = len(remaining) // 2
-                            await probe_bucket(remaining[:midpoint])
-                            await probe_bucket(remaining[midpoint:])
-                        else:
-                            remaining[0].evidence = (
-                                "form field changed the response without reflecting its marker "
-                                f"(HTTP {remaining[0].status})"
-                            )
-                    else:
-                        for item in remaining:
-                            item.evidence = f"form marker not reflected; no response delta (HTTP {item.status})"
-
-                ordered = sorted(by_name.values(), key=lambda item: (item.risk != "high", item.name))
-                for offset in range(0, len(ordered), self.batch_size):
-                    await probe_bucket(ordered[offset:offset + self.batch_size])
-
         results = await asyncio.gather(
-            *(probe_group(group) for group in groups.values()), return_exceptions=True
+            *(
+                self._probe_form_group(group, semaphore, base_body)
+                for group in groups.values()
+            ),
+            return_exceptions=True,
         )
         for group, result in zip(groups.values(), results):
             if isinstance(result, Exception):
-                self.console.warn(f"Form parameter batch failed for {group['url']}: {str(result)[:200]}")
+                self.console.warn(
+                    f"Form parameter batch failed for {group['url']}: {str(result)[:200]}"
+                )
         reflected = sum(candidate.reflected for candidate in candidates)
         if candidates:
             self.console.info(
-                f"Batched form reflection probe: {reflected}/{len(candidates)} reflecting field(s)",
+                f"Batched form reflection probe: {reflected}/{len(candidates)} "
+                "reflecting field(s)",
                 important=False,
             )
         return list(candidates)
+
+    async def _probe_form_group(
+        self,
+        group: Dict[str, Any],
+        semaphore: asyncio.Semaphore,
+        base_body: Dict[str, str],
+    ) -> None:
+        url = str(group["url"])
+        by_name: Dict[str, ParameterCandidate] = group["candidates"]
+        baselines: List[Any] = []
+        async with semaphore:
+            for _ in range(2):
+                try:
+                    response = await self.http.post(
+                        url, data=dict(base_body), allow_redirects=False
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+                if not getattr(response, "error", None):
+                    baselines.append(response)
+
+            baseline_similarity, baseline_dynamic = self._baseline_state(
+                baselines, []
+            )
+            for candidate in by_name.values():
+                candidate.baseline_similarity = baseline_similarity
+                candidate.baseline_dynamic = baseline_dynamic
+                candidate.method = "POST"
+                candidate.probe_url = url
+
+            ordered = sorted(
+                by_name.values(), key=lambda item: (item.risk != "high", item.name)
+            )
+            for offset in range(0, len(ordered), self.batch_size):
+                await self._probe_form_bucket(
+                    ordered[offset : offset + self.batch_size],
+                    url,
+                    base_body,
+                    baselines,
+                    baseline_dynamic,
+                )
+
+    async def _probe_form_bucket(
+        self,
+        bucket: Sequence[ParameterCandidate],
+        url: str,
+        base_body: Dict[str, str],
+        baselines: Sequence[Any],
+        baseline_dynamic: bool,
+    ) -> None:
+        if not bucket:
+            return
+        markers = {item.name: self._new_marker() for item in bucket}
+        body = dict(base_body)
+        body.update(markers)
+        try:
+            response = await self.http.post(url, data=body, allow_redirects=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for item in bucket:
+                item.evidence = f"batched form request failed: {str(exc)[:240]}"
+            return
+        if getattr(response, "error", None):
+            for item in bucket:
+                item.evidence = (
+                    f"batched form request failed: {str(response.error)[:240]}"
+                )
+            return
+
+        text = str(getattr(response, "text", "") or "")
+        remaining: List[ParameterCandidate] = []
+        reflected_names: Set[str] = set()
+        for item in bucket:
+            item.status = int(getattr(response, "status", 0) or 0)
+            marker = markers[item.name]
+            if marker in text:
+                reflected_names.add(item.name)
+                item.marker = marker
+                item.reflected = True
+                index = text.find(marker)
+                context = self._marker_context(item, text, marker, index)
+                item.evidence = (
+                    f"unique form batch marker reflected "
+                    f"(HTTP {item.status}{context})"
+                )
+            else:
+                remaining.append(item)
+
+        if not remaining:
+            return
+        if reflected_names:
+            for item in remaining:
+                item.evidence = (
+                    "no unique marker reflection in this form batch; "
+                    "other fields reflected"
+                )
+            return
+        if self._response_changed(
+            response, baselines, list(markers.values()), baseline_dynamic
+        ):
+            if len(remaining) > 1:
+                midpoint = len(remaining) // 2
+                await self._probe_form_bucket(
+                    remaining[:midpoint],
+                    url,
+                    base_body,
+                    baselines,
+                    baseline_dynamic,
+                )
+                await self._probe_form_bucket(
+                    remaining[midpoint:],
+                    url,
+                    base_body,
+                    baselines,
+                    baseline_dynamic,
+                )
+            else:
+                remaining[0].evidence = (
+                    "form field changed the response without reflecting its "
+                    f"marker (HTTP {remaining[0].status})"
+                )
+        else:
+            for item in remaining:
+                item.evidence = (
+                    f"form marker not reflected; no response delta "
+                    f"(HTTP {item.status})"
+                )
 
     async def _probe_get_batches(
         self, candidates: Sequence[ParameterCandidate]
@@ -850,128 +976,12 @@ class ReflectionProbe:
                 candidate_groups.setdefault(key, {})[candidate.name] = candidate
 
         semaphore = asyncio.Semaphore(self.concurrency)
-
-        async def probe_group(key: Tuple[str, str, str]) -> None:
-            group = groups[key]
-            base_url = str(group["url"])
-            existing: List[Tuple[str, str]] = list(group["pairs"])
-            by_name = candidate_groups[key]
-            control_name = "__xoxss_control_" + uuid.uuid4().hex[:8]
-            baselines: List[Any] = []
-            control_markers = [self._new_marker(), self._new_marker()]
-            async with semaphore:
-                for marker in control_markers:
-                    control_url = self._query_url(base_url, existing, {control_name: marker})
-                    try:
-                        response = await self.http.get(control_url, allow_redirects=False, cache=False)
-                    except Exception:
-                        continue
-                    if not getattr(response, "error", None):
-                        baselines.append(response)
-                baseline_similarity: Optional[float] = None
-                baseline_dynamic = len(baselines) < 2
-                if len(baselines) == 2:
-                    first_body = self._normalized_body(str(getattr(baselines[0], "text", "") or ""), control_markers)
-                    second_body = self._normalized_body(str(getattr(baselines[1], "text", "") or ""), control_markers)
-                    baseline_similarity = SequenceMatcher(None, first_body, second_body, autojunk=True).ratio()
-                    baseline_dynamic = (
-                        getattr(baselines[0], "status", 0) != getattr(baselines[1], "status", 0)
-                        or baseline_similarity < 0.985
-                    )
-                for candidate in by_name.values():
-                    if candidate.baseline_similarity is None:
-                        candidate.baseline_similarity = baseline_similarity
-                    candidate.baseline_dynamic = baseline_dynamic
-
-                async def probe_bucket(bucket: Sequence[ParameterCandidate]) -> None:
-                    if not bucket:
-                        return
-                    markers = {item.name: self._new_marker() for item in bucket}
-                    probe_url = self._query_url(base_url, existing, markers)
-                    try:
-                        response = await self.http.get(probe_url, allow_redirects=False, cache=False)
-                    except Exception as exc:
-                        for item in bucket:
-                            item.evidence = f"batched request failed: {exc}"[:300]
-                        return
-                    if getattr(response, "error", None):
-                        for item in bucket:
-                            item.evidence = f"batched request failed: {response.error}"[:300]
-                        return
-                    text = str(getattr(response, "text", "") or "")
-                    remaining: List[ParameterCandidate] = []
-                    reflected_names: Set[str] = set()
-                    for item in bucket:
-                        marker = markers[item.name]
-                        item.method = "GET"
-                        item.probe_url = probe_url
-                        item.status = int(getattr(response, "status", 0) or 0)
-                        if marker in text:
-                            reflected_names.add(item.name)
-                            item.reflected = True
-                            index = text.find(marker)
-                            try:
-                                analysis = self.detector.detect_context(text, index, marker)
-                                item.context = analysis.context_type.name.lower()
-                                context_evidence = f", context {item.context}, confidence {analysis.confidence:.2f}"
-                            except Exception:
-                                context_evidence = ""
-                            item.evidence = f"unique batch marker reflected (HTTP {item.status}{context_evidence})"
-                        else:
-                            remaining.append(item)
-                    if not remaining:
-                        return
-                    if reflected_names:
-                        for item in remaining:
-                            item.evidence = (
-                                "no unique marker reflection in this batch; "
-                                "other parameters in the batch reflected"
-                            )
-                        return
-                    changed = self._response_changed(response, baselines, list(markers.values()), baseline_dynamic)
-                    if changed and len(remaining) > 1:
-                        midpoint = len(remaining) // 2
-                        await probe_bucket(remaining[:midpoint])
-                        await probe_bucket(remaining[midpoint:])
-                    elif changed:
-                        remaining[0].evidence = (
-                            f"parameter changed the batched response without reflecting its marker "
-                            f"(HTTP {remaining[0].status})"
-                        )
-                    else:
-                        for item in remaining:
-                            item.evidence = f"marker not reflected; no response delta (HTTP {item.status})"
-
-                ordered = sorted(by_name.values(), key=lambda item: (item.risk != "high", item.name))
-                buckets: List[List[ParameterCandidate]] = []
-                current: List[ParameterCandidate] = []
-                for item in ordered:
-                    candidate_bucket = [*current, item]
-                    marker_values = {
-                        candidate.name: "X" * 20 for candidate in candidate_bucket
-                    }
-                    candidate_url = self._query_url(base_url, existing, marker_values)
-                    if current and (
-                        len(candidate_bucket) > self.batch_size or len(candidate_url) > 6000
-                    ):
-                        buckets.append(current)
-                        current = [item]
-                    else:
-                        current = candidate_bucket
-                    if len(current) == 1:
-                        single_url = self._query_url(
-                            base_url, existing, {item.name: "X" * 20}
-                        )
-                        if len(single_url) > 6000:
-                            item.evidence = "candidate URL exceeds the 6000-character batch safety limit"
-                            current = []
-                if current:
-                    buckets.append(current)
-                for bucket in buckets:
-                    await probe_bucket(bucket)
-
         group_results = await asyncio.gather(
-            *(probe_group(key) for key in groups), return_exceptions=True
+            *(
+                self._probe_get_group(key, groups, candidate_groups, semaphore)
+                for key in groups
+            ),
+            return_exceptions=True,
         )
         for key, result in zip(groups, group_results):
             if isinstance(result, Exception):
@@ -982,11 +992,159 @@ class ReflectionProbe:
         reflected = sum(1 for item in result if item.reflected)
         if result:
             self.console.info(
-                f"Batched reflection probe: {reflected}/{len(result)} reflecting parameter(s) "
-                f"(batch size {self.batch_size})",
+                f"Batched reflection probe: {reflected}/{len(result)} reflecting "
+                f"parameter(s) (batch size {self.batch_size})",
                 important=False,
             )
         return result
+
+    async def _probe_get_group(
+        self,
+        key: Tuple[str, str, str],
+        groups: Dict[Tuple[str, str, str], Dict[str, Any]],
+        candidate_groups: Dict[Tuple[str, str, str], Dict[str, ParameterCandidate]],
+        semaphore: asyncio.Semaphore,
+    ) -> None:
+        group = groups[key]
+        base_url = str(group["url"])
+        existing: List[Tuple[str, str]] = list(group["pairs"])
+        by_name = candidate_groups[key]
+        control_name = "__xoxss_control_" + uuid.uuid4().hex[:8]
+        baselines: List[Any] = []
+        control_markers = [self._new_marker(), self._new_marker()]
+        async with semaphore:
+            for marker in control_markers:
+                control_url = self._query_url(base_url, existing, {control_name: marker})
+                try:
+                    response = await self.http.get(
+                        control_url, allow_redirects=False, cache=False
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+                if not getattr(response, "error", None):
+                    baselines.append(response)
+            baseline_similarity, baseline_dynamic = self._baseline_state(
+                baselines, control_markers
+            )
+            for candidate in by_name.values():
+                if candidate.baseline_similarity is None:
+                    candidate.baseline_similarity = baseline_similarity
+                candidate.baseline_dynamic = baseline_dynamic
+
+            ordered = sorted(
+                by_name.values(), key=lambda item: (item.risk != "high", item.name)
+            )
+            buckets: List[List[ParameterCandidate]] = []
+            current: List[ParameterCandidate] = []
+            for item in ordered:
+                candidate_bucket = [*current, item]
+                marker_values = {
+                    candidate.name: "X" * 20 for candidate in candidate_bucket
+                }
+                candidate_url = self._query_url(base_url, existing, marker_values)
+                if current and (
+                    len(candidate_bucket) > self.batch_size
+                    or len(candidate_url) > 6000
+                ):
+                    buckets.append(current)
+                    current = [item]
+                else:
+                    current = candidate_bucket
+                if len(current) == 1:
+                    single_url = self._query_url(
+                        base_url, existing, {item.name: "X" * 20}
+                    )
+                    if len(single_url) > 6000:
+                        item.evidence = (
+                            "candidate URL exceeds the 6000-character batch "
+                            "safety limit"
+                        )
+                        current = []
+            if current:
+                buckets.append(current)
+            for bucket in buckets:
+                await self._probe_get_bucket(
+                    bucket, base_url, existing, baselines, baseline_dynamic
+                )
+
+    async def _probe_get_bucket(
+        self,
+        bucket: Sequence[ParameterCandidate],
+        base_url: str,
+        existing: Sequence[Tuple[str, str]],
+        baselines: Sequence[Any],
+        baseline_dynamic: bool,
+    ) -> None:
+        if not bucket:
+            return
+        markers = {item.name: self._new_marker() for item in bucket}
+        probe_url = self._query_url(base_url, existing, markers)
+        try:
+            response = await self.http.get(
+                probe_url, allow_redirects=False, cache=False
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for item in bucket:
+                item.evidence = f"batched request failed: {exc}"[:300]
+            return
+        if getattr(response, "error", None):
+            for item in bucket:
+                item.evidence = f"batched request failed: {response.error}"[:300]
+            return
+        text = str(getattr(response, "text", "") or "")
+        remaining: List[ParameterCandidate] = []
+        reflected_names: Set[str] = set()
+        for item in bucket:
+            marker = markers[item.name]
+            item.method = "GET"
+            item.probe_url = probe_url
+            item.status = int(getattr(response, "status", 0) or 0)
+            if marker in text:
+                reflected_names.add(item.name)
+                item.marker = marker
+                item.reflected = True
+                index = text.find(marker)
+                context_evidence = self._marker_context(item, text, marker, index)
+                item.evidence = (
+                    f"unique batch marker reflected "
+                    f"(HTTP {item.status}{context_evidence})"
+                )
+            else:
+                remaining.append(item)
+        if not remaining:
+            return
+        if reflected_names:
+            for item in remaining:
+                item.evidence = (
+                    "no unique marker reflection in this batch; "
+                    "other parameters in the batch reflected"
+                )
+            return
+        changed = self._response_changed(
+            response, baselines, list(markers.values()), baseline_dynamic
+        )
+        if changed and len(remaining) > 1:
+            midpoint = len(remaining) // 2
+            await self._probe_get_bucket(
+                remaining[:midpoint], base_url, existing, baselines, baseline_dynamic
+            )
+            await self._probe_get_bucket(
+                remaining[midpoint:], base_url, existing, baselines, baseline_dynamic
+            )
+        elif changed:
+            remaining[0].evidence = (
+                "parameter changed the batched response without reflecting its "
+                f"marker (HTTP {remaining[0].status})"
+            )
+        else:
+            for item in remaining:
+                item.evidence = (
+                    f"marker not reflected; no response delta (HTTP {item.status})"
+                )
 
 
 __all__ = [

@@ -16,8 +16,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from xoxss.core.diagnostics import Diagnostics
 from xoxss.analysis.framework_sinks import (
     is_framework_internal_sink,
     is_sanitizer_barrier,
@@ -453,7 +454,11 @@ def _sanitizer_in(expr: str) -> Tuple[bool, str]:
     return False, ""
 
 
-def analyze_javascript(code: str, url: str = "") -> List[TaintFlow]:
+def analyze_javascript(
+    code: str,
+    url: str = "",
+    diagnostics: Optional[Diagnostics] = None,
+) -> List[TaintFlow]:
     """Extract DOM-XSS source -> sink flows from a JavaScript blob.
 
     Uses the scope-aware tree-sitter backend when it is installed, and falls
@@ -470,9 +475,94 @@ def analyze_javascript(code: str, url: str = "") -> List[TaintFlow]:
 
             if AVAILABLE:
                 return analyze_javascript_cst(code, url)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Falling back to the regex analyser loses flow precision.  Record
+            # it: otherwise an installed-but-crashing tree-sitter backend looks
+            # exactly like a target with no DOM-XSS flows.
+            if diagnostics is not None:
+                diagnostics.record(
+                    "cst_taint", exc, stage="ast backend fallback", url=url
+                )
     return analyze_javascript_regex(code, url)
+
+
+def _direct_source(expr: str) -> str:
+    for source_name, source_pattern in SOURCE_PATTERNS.items():
+        if re.search(source_pattern, expr, flags=re.I):
+            return source_name
+    return ""
+
+
+def _alias_for(
+    expr: str,
+    taint_names: Set[str],
+    assignments: Dict[str, List[Tuple[str, int, int, str]]],
+    match_start: int,
+) -> str:
+    for name in taint_names:
+        if not _word_in(name, expr):
+            continue
+        # Guard 3: Minified variable name collision.  If the name is short
+        # (e.g. 'e', 'id', 'db'), verify lexical proximity (within 800 chars).
+        if name in SAFE_MINIFIED_NAMES:
+            assign_entries = assignments.get(name, [])
+            if not any(
+                0 <= match_start - entry[2] <= 800 for entry in assign_entries
+            ):
+                continue
+        return name
+    return ""
+
+
+def _sanitizer_state(
+    expr: str,
+    alias: str,
+    assignments: Dict[str, List[Tuple[str, int, int, str]]],
+) -> Tuple[bool, str]:
+    sanitized, sanitizer = _sanitizer_in(expr)
+    if not sanitized:
+        barrier, barrier_name = is_sanitizer_barrier(expr)
+        if barrier:
+            sanitized, sanitizer = True, barrier_name
+    if alias and not sanitized:
+        # Inspect the assignments that produced the alias.
+        for entry_expr, _line, _pos, _op in assignments.get(alias, []):
+            entry_sanitized, entry_sanitizer = _sanitizer_in(entry_expr)
+            if entry_sanitized:
+                sanitized, sanitizer = entry_sanitized, entry_sanitizer
+            else:
+                barrier, barrier_name = is_sanitizer_barrier(entry_expr)
+                if barrier:
+                    sanitized, sanitizer = True, barrier_name
+    return sanitized, sanitizer
+
+
+def _source_from_alias(
+    alias: str,
+    assignments: Dict[str, List[Tuple[str, int, int, str]]],
+    taint_names: Set[str],
+    tainted: Dict[str, Tuple[str, int, int]],
+    match_start: int,
+) -> str:
+    preceding_entries = [
+        entry for entry in assignments.get(alias, []) if entry[2] < match_start
+    ]
+    if not preceding_entries:
+        return ""
+    last_expr = preceding_entries[-1][0]
+    # A reassignment to a static literal or empty value is safe.
+    if is_static_or_feature_detection(last_expr):
+        return ""
+    for source_name, source_pattern in SOURCE_PATTERNS.items():
+        if re.search(source_pattern, last_expr, flags=re.I):
+            return source_name
+    if alias not in SAFE_MINIFIED_NAMES:
+        for taint_name in taint_names:
+            if _word_in(taint_name, last_expr):
+                source_name = tainted.get(taint_name, ("unknown", 0, 0))[0]
+                if source_name and source_name != "unknown":
+                    return source_name
+    return ""
 
 
 def analyze_javascript_regex(code: str, url: str = "") -> List[TaintFlow]:
@@ -488,7 +578,6 @@ def analyze_javascript_regex(code: str, url: str = "") -> List[TaintFlow]:
 
     flows: List[TaintFlow] = []
     seen: Set[str] = set()
-
     is_third_party = is_third_party_analytics(url, cleaned)
 
     for sink_name, pattern, context, needs_string in SINK_PATTERNS:
@@ -497,35 +586,22 @@ def analyze_javascript_regex(code: str, url: str = "") -> List[TaintFlow]:
             if not expr:
                 continue
 
-            # Guard 1: Static string literal or feature-detection probe (zero attacker input)
+            # Guard 1: Static string literal or feature-detection probe.
             if is_static_or_feature_detection(expr):
                 continue
 
             snippet = _snippet(cleaned, match.start())
 
-            # Guard 2: Framework runtime internal sink (Vue 3, Alpine, React, jQuery internals)
+            # Guard 2: Framework runtime internal sink.
             if is_framework_internal_sink(cleaned, snippet, match.start()):
                 continue
 
-            direct_source = ""
-            for source_name, source_pattern in SOURCE_PATTERNS.items():
-                if re.search(source_pattern, expr, flags=re.I):
-                    direct_source = source_name
-                    break
-
-            alias = ""
-            if not direct_source:
-                for name in taint_names:
-                    if _word_in(name, expr):
-                        # Guard 3: Minified variable name collision
-                        # If the name is short (e.g. 'e', 'id', 'db'), verify lexical proximity (within 800 chars)
-                        if name in SAFE_MINIFIED_NAMES:
-                            assign_entries = assignments.get(name, [])
-                            if not any(0 <= match.start() - entry[2] <= 800 for entry in assign_entries):
-                                continue
-                        alias = name
-                        break
-
+            direct_source = _direct_source(expr)
+            alias = (
+                ""
+                if direct_source
+                else _alias_for(expr, taint_names, assignments, match.start())
+            )
             if not direct_source and not alias:
                 continue
 
@@ -533,50 +609,10 @@ def analyze_javascript_regex(code: str, url: str = "") -> List[TaintFlow]:
             if needs_string and re.fullmatch(r"['\"][^'\"]*['\"]", expr):
                 continue
 
-            sanitized, sanitizer = _sanitizer_in(expr)
-            if not sanitized:
-                barrier, barrier_name = is_sanitizer_barrier(expr)
-                if barrier:
-                    sanitized, sanitizer = True, barrier_name
-
-            if alias and not sanitized:
-                # Inspect the assignments that produced the alias.
-                chain: List[str] = [alias]
-                for entry_expr, _line, _pos, _op in assignments.get(alias, []):
-                    if _sanitizer_in(entry_expr)[0]:
-                        sanitized, sanitizer = _sanitizer_in(entry_expr)
-                    else:
-                        barrier, barrier_name = is_sanitizer_barrier(entry_expr)
-                        if barrier:
-                            sanitized, sanitizer = True, barrier_name
-                    for other in taint_names:
-                        if other != alias and _word_in(other, entry_expr) and other not in chain:
-                            chain.append(other)
-
-            source_name = direct_source
-            if not source_name and alias:
-                preceding_entries = [e for e in assignments.get(alias, []) if e[2] < match.start()]
-                if not preceding_entries:
-                    continue
-                last_assign = preceding_entries[-1]
-                last_expr = last_assign[0]
-
-                # If the variable was reassigned to a static literal or empty value, it is safe
-                if is_static_or_feature_detection(last_expr):
-                    continue
-
-                for s_name, s_pat in SOURCE_PATTERNS.items():
-                    if re.search(s_pat, last_expr, flags=re.I):
-                        source_name = s_name
-                        break
-
-                if not source_name and alias not in SAFE_MINIFIED_NAMES:
-                    for t_name in taint_names:
-                        if _word_in(t_name, last_expr):
-                            source_name = tainted.get(t_name, ("unknown", 0, 0))[0]
-                            if source_name and source_name != "unknown":
-                                break
-
+            sanitized, sanitizer = _sanitizer_state(expr, alias, assignments)
+            source_name = direct_source or _source_from_alias(
+                alias, assignments, taint_names, tainted, match.start()
+            )
             if not source_name or source_name == "unknown":
                 continue
 

@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "description": "Machine-readable ground truth for the local XOXSS reflected/DOM/stored benchmark corpus. Every case's expected outcome must match benchmarks/cases.json.",
+  "defaults": {
+    "finding": "vulnerable",
+    "none": "not-vulnerable"
+  },
+  "cases": {
+    "reflected-html-text": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped query value reflected into HTML text; a complete tag executes."},
+    "reflected-html-text-trailing-markup": {"expected": "finding", "classification": "vulnerable", "rationale": "Reflected XSS followed by real markup; the corpus must win over dangling capture."},
+    "reflected-html-attribute": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped value breaks out of a double-quoted attribute."},
+    "reflected-script-string": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped value breaks out of a single-quoted JavaScript string."},
+    "reflected-url-attribute": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped value lands in href; a javascript: scheme executes on click/navigation."},
+    "reflected-svg-context": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped value inside SVG text can inject an executing element."},
+    "reflected-json": {"expected": "none", "classification": "not-vulnerable", "rationale": "JSON body reflection is inert unless a DOM sink later consumes it."},
+    "dom-location-search": {"expected": "finding", "classification": "vulnerable", "rationale": "location.search flows to innerHTML."},
+    "dom-location-hash": {"expected": "finding", "classification": "vulnerable", "rationale": "decoded location.hash flows to insertAdjacentHTML."},
+    "dom-local-storage": {"expected": "finding", "classification": "vulnerable", "rationale": "localStorage value flows to innerHTML."},
+    "dom-session-storage": {"expected": "finding", "classification": "vulnerable", "rationale": "sessionStorage value flows to outerHTML."},
+    "dom-window-name": {"expected": "finding", "classification": "vulnerable", "rationale": "window.name flows to document.write."},
+    "dom-postmessage": {"expected": "finding", "classification": "vulnerable", "rationale": "message.data flows to innerHTML."},
+    "api-to-dom": {"expected": "finding", "classification": "vulnerable", "rationale": "JSON API response is written to innerHTML."},
+    "delayed-rendering-dom": {"expected": "finding", "classification": "vulnerable", "rationale": "Tainted value reaches innerHTML after a timer delay."},
+    "framework-rendering-dom": {"expected": "finding", "classification": "vulnerable", "rationale": "Framework-style template rendering writes a raw value to innerHTML."},
+    "stored-user-content": {"expected": "finding", "classification": "vulnerable", "rationale": "POSTed comment is persisted and re-rendered without encoding."},
+    "authenticated-route": {"expected": "finding", "classification": "vulnerable", "rationale": "Authenticated route reflects the query value unescaped."},
+    "multi-param-endpoint": {"expected": "finding", "classification": "vulnerable", "rationale": "Three independent parameters (HTML text, attribute, HTML text) reflect unescaped on one endpoint."},
+    "escaped-reflection-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "html.escape removes executable delimiters."},
+    "comment-inert-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped value inside an HTML comment cannot break out."},
+    "script-escaped-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "json.dumps escapes quotes so the value stays inside the string."},
+    "textarea-inert-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped value inside textarea cannot close the element."},
+    "event-data-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped data attribute is not executable."},
+    "unreachable-sink-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Taint reaches textContent, which never parses HTML."},
+    "dynamic-timestamp-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped reflection plus a volatile timestamp must not be treated as an anomaly."},
+    "random-id-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped reflection plus a random identifier is template noise."},
+    "personalized-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Escaped reflection plus personalized text is not an injection."},
+    "template-variation-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Unrelated template changes must not produce a finding."},
+    "sanitized-dom-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Tainted value is rendered with textContent."},
+    "static-token-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Static page with no reflection at all."},
+    "duplicate-discovery": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped reflection in HTML text; the page also links to itself and hosts a GET form to itself, so crawling re-offers the same injection point."},
+    "capped-multi-param": {"expected": "finding", "classification": "vulnerable", "rationale": "Three independent parameters reflect unescaped on one endpoint; the case pins a per-endpoint investigation cap of 1."}
+  }
+}

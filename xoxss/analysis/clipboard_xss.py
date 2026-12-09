@@ -9,7 +9,7 @@ Detects XSS vulnerabilities via clipboard operations:
 """
 
 import re
-from typing import Dict, List, Set
+from typing import ClassVar, Dict, List, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -41,7 +41,7 @@ class ClipboardXSSDetector:
     """
 
     # Clipboard API patterns
-    CLIPBOARD_PATTERNS = {
+    CLIPBOARD_PATTERNS: ClassVar = {
         # --- Write APIs --------------------------------------------------
         ClipboardSink.CLIPBOARD_WRITE: [
             # original
@@ -178,7 +178,7 @@ class ClipboardXSSDetector:
     }
 
     # Dangerous clipboard integration patterns
-    DANGEROUS_PATTERNS = [
+    DANGEROUS_PATTERNS: ClassVar = [
         # --- Direct HTML Injection Sinks --------------------------------
         r'innerHTML\s*=\s*clipboardData',
         r'outerHTML\s*=\s*clipboardData',
@@ -324,7 +324,7 @@ class ClipboardXSSDetector:
     ]
 
     # XSS payloads for clipboard testing
-    CLIPBOARD_XSS_PAYLOADS = [
+    CLIPBOARD_XSS_PAYLOADS: ClassVar = [
         # --- 1. Basic & Event Handler Vectors --------------------------
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",

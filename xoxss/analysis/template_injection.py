@@ -13,7 +13,7 @@ Detects and generates payloads for modern JavaScript framework template injectio
 """
 
 import re
-from typing import Dict, List, Optional, Set
+from typing import ClassVar, Dict, List, Optional, Set
 from dataclasses import dataclass
 from enum import Enum
 
@@ -58,7 +58,7 @@ class TemplateInjectionDetector:
     """
 
     # Framework detection patterns
-    FRAMEWORK_PATTERNS = {
+    FRAMEWORK_PATTERNS: ClassVar = {
         Framework.ANGULAR: [
             r'ng-app\s*=',
             r'\[ng[A-Z][a-zA-Z]*\]\s*=',
@@ -188,7 +188,7 @@ class TemplateInjectionDetector:
     }
 
     # Template injection payloads per framework
-    FRAMEWORK_PAYLOADS = {
+    FRAMEWORK_PAYLOADS: ClassVar = {
         Framework.ANGULAR: [
             "{{constructor.constructor('alert(1)')()}}",
             "{{[].map.constructor('alert(1)')()}}",
@@ -285,7 +285,7 @@ class TemplateInjectionDetector:
     }
 
     # Common template delimiters
-    TEMPLATE_DELIMITERS = {
+    TEMPLATE_DELIMITERS: ClassVar = {
         Framework.ANGULAR: ['{{', '}}'],
         Framework.VUE: ['{{', '}}'],
         Framework.SVELTE: ['{', '}'],

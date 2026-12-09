@@ -16,7 +16,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # The scanner implementation lives in xoxss.scanner (moved out of the root
 # xoxss.py so the package and the console script share one code path).
 # ``main`` is exposed lazily to keep ``import xoxss`` cheap.
-_SCANNER_EXPORTS = {"main": "xoxss.scanner"}
+_SCANNER_EXPORTS: dict[str, str] = {"main": "xoxss.scanner"}
 
 __all__ = ["__version__", "main"]
 

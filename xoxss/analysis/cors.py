@@ -2,7 +2,7 @@
 CORS (Cross-Origin Resource Sharing) analysis module.
 """
 
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
@@ -43,7 +43,7 @@ class CORSAnalyzer:
     Analyzes CORS headers for misconfigurations and security risks.
     """
 
-    CORS_HEADERS = [
+    CORS_HEADERS: ClassVar = [
         # --- original -----------------------------------------------------
         'access-control-allow-origin',
         'access-control-allow-credentials',
@@ -107,7 +107,7 @@ class CORSAnalyzer:
         'accesscontrolallowcredentials',
     ]
 
-    SENSITIVE_HEADERS = [
+    SENSITIVE_HEADERS: ClassVar = [
         # --- original -----------------------------------------------------
         'authorization',
         'cookie',

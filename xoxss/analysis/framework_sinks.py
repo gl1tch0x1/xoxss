@@ -4,7 +4,7 @@ Provides XSS bypass techniques for popular JavaScript frameworks.
 """
 
 import re
-from typing import List, Optional, Tuple
+from typing import ClassVar, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
@@ -40,7 +40,7 @@ class FrameworkSinkExploiter:
     """
 
     # React bypasses
-    REACT_BYPASSES = [
+    REACT_BYPASSES: ClassVar = [
         FrameworkBypass(
             framework=Framework.REACT,
             technique="dangerouslySetInnerHTML",
@@ -68,7 +68,7 @@ class FrameworkSinkExploiter:
     ]
 
     # Vue bypasses
-    VUE_BYPASSES = [
+    VUE_BYPASSES: ClassVar = [
         FrameworkBypass(
             framework=Framework.VUE,
             technique="v-html",
@@ -96,7 +96,7 @@ class FrameworkSinkExploiter:
     ]
 
     # Angular bypasses
-    ANGULAR_BYPASSES = [
+    ANGULAR_BYPASSES: ClassVar = [
         FrameworkBypass(
             framework=Framework.ANGULAR,
             technique="bypassSecurityTrustHtml",
@@ -124,7 +124,7 @@ class FrameworkSinkExploiter:
     ]
 
     # jQuery bypasses
-    JQUERY_BYPASSES = [
+    JQUERY_BYPASSES: ClassVar = [
         FrameworkBypass(
             framework=Framework.JQUERY,
             technique="html",

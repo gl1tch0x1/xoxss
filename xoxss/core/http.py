@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -36,6 +37,7 @@ except Exception:  # pragma: no cover - optional dependency
 if TYPE_CHECKING:  # pragma: no cover - optional runtime dependency
     from aiohttp import ClientResponse, ClientSession
 
+from xoxss.core.cache import CacheBackend, create_cache
 from xoxss.utils.helpers import truncate
 
 _LOGGER = logging.getLogger(__name__)
@@ -124,7 +126,7 @@ class RateLimiter:
 class HttpEngine:
     """aiohttp wrapper with retries, backoff, rate limiting and a small TTL cache."""
 
-    RETRY_STATUS = {429, 500, 502, 503, 504}
+    RETRY_STATUS: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
     def __init__(
         self,
@@ -142,12 +144,15 @@ class HttpEngine:
         insecure: bool = False,
         cache_ttl: float = 60.0,
         cache_size: int = 512,
+        cache_url: str = "",
+        cache_namespace: str = "xoxss",
         max_response_bytes: int = 5 * 1024 * 1024,
         redirect_scope: Optional[Any] = None,
         auth_state: Optional[str] = None,
         http2: bool = False,
         impersonate: Optional[str] = None,
         auth_origin: Optional[str] = None,
+        budget: Any = None,
     ):
         self.console = console
         self.stats = stats
@@ -193,9 +198,16 @@ class HttpEngine:
         self._host_semaphores: Dict[str, asyncio.Semaphore] = {}
         self.session: Optional["ClientSession"] = None
         self._cache: Dict[str, Tuple[float, HttpResponse]] = {}
+        self._cache_backend: CacheBackend = create_cache(
+            cache_url,
+            max_entries=cache_size,
+            default_ttl=cache_ttl,
+            namespace=cache_namespace,
+        )
         self._host_failures: Counter = Counter()
         self._smart_limiter = None
         self._use_smart_rate = False
+        self.budget = budget
 
     async def start(self) -> None:
         if self.transport == "curl":
@@ -217,6 +229,8 @@ class HttpEngine:
                 options["http_version"] = CurlHttpVersion.V2_0
             try:
                 self.session = CurlAsyncSession(**options)  # type: ignore[assignment]
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 # A misspelled impersonation profile (or a curl build without
                 # HTTP/2) must not abort the scan; degrade to aiohttp.
@@ -314,7 +328,9 @@ class HttpEngine:
                     cookie, response_url=URL(f"{scheme}://{domain}{cookie_path}")
                 )
                 loaded += 1
-            self.console.info(f"Loaded {loaded} domain-scoped auth cookie(s) from Playwright storage state", important=False)
+            self.console.debug(f"Loaded {loaded} domain-scoped auth cookie(s) from Playwright storage state")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.console.warn(f"Could not load HTTP auth cookies from --auth-state: {exc}")
 
@@ -361,6 +377,8 @@ class HttpEngine:
                 f"Loaded {loaded} domain-scoped auth cookie(s) from Playwright storage state",
                 important=False,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.console.warn(f"Could not load HTTP auth cookies from --auth-state: {exc}")
 
@@ -368,9 +386,17 @@ class HttpEngine:
         if self.session is not None:
             try:
                 await self.session.close()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 _LOGGER.debug("HTTP session close failed: %s", exc)
         self.session = None
+        try:
+            await self._cache_backend.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("HTTP cache close failed: %s", exc)
 
     def enable_smart_rate(self, initial_rate: float) -> None:
         """Enable adaptive smart rate limiting."""
@@ -396,8 +422,20 @@ class HttpEngine:
         headers: Optional[Dict[str, str]] = None,
         allow_redirects: bool = True,
         cache: bool = False,
+        test_id: str = "",
+        point_key: str = "",
+        confirmation: bool = False,
     ) -> HttpResponse:
-        return await self.request("GET", url, headers=headers, allow_redirects=allow_redirects, cache=cache)
+        return await self.request(
+            "GET",
+            url,
+            headers=headers,
+            allow_redirects=allow_redirects,
+            cache=cache,
+            test_id=test_id,
+            point_key=point_key,
+            confirmation=confirmation,
+        )
 
     async def post(
         self,
@@ -407,6 +445,9 @@ class HttpEngine:
         json_body: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
         allow_redirects: bool = True,
+        test_id: str = "",
+        point_key: str = "",
+        confirmation: bool = False,
     ) -> HttpResponse:
         return await self.request(
             "POST",
@@ -415,6 +456,9 @@ class HttpEngine:
             json_body=json_body,
             headers=headers,
             allow_redirects=allow_redirects,
+            test_id=test_id,
+            point_key=point_key,
+            confirmation=confirmation,
         )
 
     async def request(
@@ -427,6 +471,9 @@ class HttpEngine:
         json_body: Optional[Dict[str, Any]] = None,
         allow_redirects: bool = True,
         cache: bool = False,
+        test_id: str = "",
+        point_key: str = "",
+        confirmation: bool = False,
     ) -> HttpResponse:
         if self.redirect_scope is not None and not self.redirect_scope(url):
             self.stats.errors += 1
@@ -437,14 +484,27 @@ class HttpEngine:
         cache_key = ""
         if cache:
             cache_key = self._cache_key(method, url, headers, data, json_body)
-            if cache_key in self._cache:
-                expiry, cached = self._cache[cache_key]
-                if expiry > time.monotonic():
-                    hit = HttpResponse(**{**cached.__dict__, "from_cache": True})
-                    return hit
+            cached = await self._cache_get(cache_key)
+            if cached is not None:
+                return cached
+
+        if self.budget is not None:
+            host = (urlsplit(url).hostname or "").lower()
+            try:
+                allowed = await self.budget.try_charge_request(
+                    host=host,
+                    point_key=point_key,
+                    test_id=test_id,
+                    confirmation=confirmation,
+                )
+            except Exception:
+                allowed = False
+            if not allowed:
+                self.stats.errors += 1
+                return HttpResponse(url=url, error="request budget exhausted")
 
         if self.transport == "curl":
-            return await self._request_curl(
+            result = await self._request_curl(
                 method,
                 url,
                 headers=headers,
@@ -454,127 +514,77 @@ class HttpEngine:
                 cache=cache,
                 cache_key=cache_key,
             )
+        else:
+            result = await self._request_aiohttp(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                json_body=json_body,
+                allow_redirects=allow_redirects,
+                cache_key=cache_key,
+            )
+        await self._charge_bytes(result)
+        return result
 
+    def _cache_hit(self, cache_key: str) -> Optional[HttpResponse]:
+        entry = self._cache.get(cache_key)
+        if entry is None:
+            return None
+        expiry, cached = entry
+        if expiry <= time.monotonic():
+            return None
+        return HttpResponse(**{**cached.__dict__, "from_cache": True})
+
+    async def _charge_bytes(self, response: HttpResponse) -> None:
+        if self.budget is None:
+            return
+        try:
+            size = len(response.raw or b"")
+            if not size and response.text:
+                size = len(response.text.encode("utf-8", "replace"))
+            await self.budget.try_charge_bytes(size)
+        except Exception:
+            pass
+
+    async def _request_aiohttp(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]],
+        data: Optional[Any],
+        json_body: Optional[Dict[str, Any]],
+        allow_redirects: bool,
+        cache_key: str,
+    ) -> HttpResponse:
         delay = 0.0
         last_error = "request failed after retries"
         for attempt in range(self.retries + 1):
             if delay:
                 await asyncio.sleep(delay)
             try:
-                host = (urlsplit(url).hostname or "").lower()
-                host_semaphore = self._host_semaphores.get(host)
-                if host_semaphore is None:
-                    host_semaphore = asyncio.Semaphore(self.per_host_concurrency)
-                    self._host_semaphores[host] = host_semaphore
-                async with host_semaphore, self.semaphore:
-                    assert self.session is not None
-                    current_url, current_method = url, method
-                    current_data, current_json = data, json_body
-                    response: Optional[ClientResponse] = None
-                    started = time.monotonic()
-                    sent_headers: Dict[str, str] = {}
-                    sent_body = ""
-                    for redirect_count in range(11):
-                        await self._apply_rate_limit(urlsplit(current_url).hostname or "")
-                        sent_headers, sent_body = self._sent_request(
-                            current_url, headers, current_data, current_json
-                        )
-                        response = await self.session.request(
-                            current_method,
-                            current_url,
-                            headers=sent_headers,
-                            data=current_data,
-                            json=current_json,
-                            allow_redirects=False,
-                            proxy=self.proxy,
-                            ssl=not self.insecure,
-                        )
-                        self.stats.requests += 1
-                        location = response.headers.get("Location")
-                        is_redirect = response.status in (301, 302, 303, 307, 308) and location
-                        if not (allow_redirects and is_redirect):
-                            break
-                        next_url = urljoin(str(response.url), location)
-                        if not self._redirect_allowed(str(response.url), next_url):
-                            self.stats.redirects_blocked += 1
-                            result = HttpResponse(
-                                url=str(response.url), status=response.status,
-                                headers={k.lower(): v for k, v in response.headers.items()},
-                                error="redirect target is outside the configured scan scope",
-                            )
-                            response.release()
-                            return result
-                        response.release()
-                        if redirect_count == 10:
-                            return HttpResponse(url=current_url, error="too many redirects")
-                        if response.status == 303 or (response.status in (301, 302) and current_method.upper() == "POST"):
-                            current_method, current_data, current_json = "GET", None, None
-                        current_url = next_url
-                    assert response is not None
-                    try:
-                        raw = bytearray()
-                        while len(raw) <= self.max_response_bytes:
-                            chunk = await response.content.read(min(65536, self.max_response_bytes + 1 - len(raw)))
-                            if not chunk:
-                                break
-                            raw.extend(chunk)
-                        truncated = len(raw) > self.max_response_bytes
-                        if truncated:
-                            del raw[self.max_response_bytes:]
-                        try:
-                            text = bytes(raw).decode(response.get_encoding() or "utf-8", "replace")
-                        except (LookupError, RuntimeError):
-                            text = bytes(raw).decode("utf-8", "replace")
-                        elapsed = time.monotonic() - started
-                        result = HttpResponse(
-                            url=str(response.url),
-                            status=response.status,
-                            headers={k.lower(): v for k, v in response.headers.items()},
-                            text=text,
-                            raw=bytes(raw),
-                            elapsed=elapsed,
-                            truncated=truncated,
-                            request_method=current_method,
-                            request_url=current_url,
-                            request_headers=sent_headers,
-                            request_body=sent_body,
-                        )
-                        if truncated:
-                            self.stats.truncated_responses += 1
-                            self.console.debug(
-                                f"Response from {truncate(str(response.url), 120)} exceeded "
-                                f"{self.max_response_bytes} bytes; analysis used a truncated body"
-                            )
-                        # Track for smart rate limiter
-                        if self._use_smart_rate and self._smart_limiter:
-                            self._smart_limiter.record_request(
-                                success=response.status < 400,
-                                elapsed=elapsed,
-                                is_retry=False
-                            )
-
-                        if response.status in self.RETRY_STATUS and attempt < self.retries:
-                            delay = self._retry_delay(response, attempt)
-                            self.stats.blocked += 1
-                            self.console.debug(
-                                f"{method} {truncate(url, 120)} -> HTTP {response.status}, retrying in {delay:.1f}s"
-                            )
-                            continue
-                        self.console.debug(
-                            f"{method} {truncate(url, 120)} -> {response.status} ({elapsed * 1000:.0f} ms)"
-                        )
-                        if cache:
-                            self._store_cache(cache_key, result)
-                        return result
-                    finally:
-                        response.release()
+                result, retry_delay = await self._aiohttp_attempt(
+                    method, url, headers, data, json_body, allow_redirects, attempt
+                )
+                if retry_delay is not None:
+                    delay = retry_delay
+                    continue
+                if cache_key:
+                    await self._cache_put(cache_key, result)
+                return result
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
                 delay = min(8.0, 0.6 * (2 ** attempt))
-                self.console.debug(f"{method} {truncate(url, 120)} -> timeout, retry {attempt + 1}/{self.retries}")
+                self.console.debug(
+                    f"{method} {truncate(url, 120)} -> timeout, "
+                    f"retry {attempt + 1}/{self.retries}"
+                )
                 if self._use_smart_rate and self._smart_limiter:
-                    self._smart_limiter.record_request(success=False, elapsed=delay, is_retry=True)
+                    self._smart_limiter.record_request(
+                        success=False, elapsed=delay, is_retry=True
+                    )
             except socket.gaierror as exc:
                 host = urlsplit(url).hostname or "unknown host"
                 last_error = f"DNS resolution failed for {host}: {exc}"
@@ -609,10 +619,178 @@ class HttpEngine:
                 if host:
                     self._host_failures[host] += 1
                 if self._use_smart_rate and self._smart_limiter:
-                    self._smart_limiter.record_request(success=False, elapsed=delay, is_retry=True)
+                    self._smart_limiter.record_request(
+                        success=False, elapsed=delay, is_retry=True
+                    )
 
         self.stats.errors += 1
         return HttpResponse(url=url, error=last_error)
+
+    async def _aiohttp_attempt(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Dict[str, str]],
+        data: Optional[Any],
+        json_body: Optional[Dict[str, Any]],
+        allow_redirects: bool,
+        attempt: int,
+    ) -> Tuple[HttpResponse, Optional[float]]:
+        """Run one attempt; the second value is a retry delay, or ``None``."""
+        host = (urlsplit(url).hostname or "").lower()
+        host_semaphore = self._host_semaphores.get(host)
+        if host_semaphore is None:
+            host_semaphore = asyncio.Semaphore(self.per_host_concurrency)
+            self._host_semaphores[host] = host_semaphore
+        async with host_semaphore, self.semaphore:
+            assert self.session is not None
+            exchange = await self._follow_redirects(
+                url, method, headers, data, json_body, allow_redirects
+            )
+            if isinstance(exchange, HttpResponse):
+                return exchange, None
+            response, current_method, current_url, sent_headers, sent_body, started = exchange
+            try:
+                result = await self._read_aiohttp_response(
+                    response, started, current_method, current_url, sent_headers, sent_body
+                )
+                if result.status in self.RETRY_STATUS and attempt < self.retries:
+                    retry_delay = self._retry_delay(response, attempt)
+                else:
+                    retry_delay = None
+            finally:
+                response.release()
+            if retry_delay is not None:
+                self.stats.blocked += 1
+                self.console.debug(
+                    f"{method} {truncate(url, 120)} -> HTTP {result.status}, "
+                    f"retrying in {retry_delay:.1f}s"
+                )
+                return result, retry_delay
+            self.console.debug(
+                f"{method} {truncate(url, 120)} -> {result.status} "
+                f"({result.elapsed * 1000:.0f} ms)"
+            )
+            return result, None
+
+    async def _follow_redirects(
+        self,
+        url: str,
+        method: str,
+        headers: Optional[Dict[str, str]],
+        data: Optional[Any],
+        json_body: Optional[Dict[str, Any]],
+        allow_redirects: bool,
+    ) -> Any:
+        """Follow same-scope redirects; returns a tuple or a terminal HttpResponse."""
+        assert self.session is not None
+        current_url, current_method = url, method
+        current_data, current_json = data, json_body
+        response: Optional[ClientResponse] = None
+        started = time.monotonic()
+        sent_headers: Dict[str, str] = {}
+        sent_body = ""
+        for redirect_count in range(11):
+            await self._apply_rate_limit(urlsplit(current_url).hostname or "")
+            sent_headers, sent_body = self._sent_request(
+                current_url, headers, current_data, current_json
+            )
+            response = await self.session.request(
+                current_method,
+                current_url,
+                headers=sent_headers,
+                data=current_data,
+                json=current_json,
+                allow_redirects=False,
+                proxy=self.proxy,
+                ssl=not self.insecure,
+            )
+            self.stats.requests += 1
+            location = response.headers.get("Location")
+            is_redirect = response.status in (301, 302, 303, 307, 308) and location
+            if not (allow_redirects and is_redirect):
+                break
+            next_url = urljoin(str(response.url), location)
+            if not self._redirect_allowed(str(response.url), next_url):
+                self.stats.redirects_blocked += 1
+                result = HttpResponse(
+                    url=str(response.url),
+                    status=response.status,
+                    headers={k.lower(): v for k, v in response.headers.items()},
+                    error="redirect target is outside the configured scan scope",
+                )
+                response.release()
+                return result
+            response.release()
+            if redirect_count == 10:
+                return HttpResponse(url=current_url, error="too many redirects")
+            if response.status == 303 or (
+                response.status in (301, 302) and current_method.upper() == "POST"
+            ):
+                current_method, current_data, current_json = "GET", None, None
+            current_url = next_url
+        assert response is not None
+        return (
+            response,
+            current_method,
+            current_url,
+            sent_headers,
+            sent_body,
+            started,
+        )
+
+    async def _read_aiohttp_response(
+        self,
+        response: "ClientResponse",
+        started: float,
+        current_method: str,
+        current_url: str,
+        sent_headers: Dict[str, str],
+        sent_body: str,
+    ) -> HttpResponse:
+        raw = bytearray()
+        while len(raw) <= self.max_response_bytes:
+            chunk = await response.content.read(
+                min(65536, self.max_response_bytes + 1 - len(raw))
+            )
+            if not chunk:
+                break
+            raw.extend(chunk)
+        truncated = len(raw) > self.max_response_bytes
+        if truncated:
+            del raw[self.max_response_bytes:]
+        try:
+            text = bytes(raw).decode(response.get_encoding() or "utf-8", "replace")
+        except (LookupError, RuntimeError):
+            text = bytes(raw).decode("utf-8", "replace")
+        elapsed = time.monotonic() - started
+        result = HttpResponse(
+            url=str(response.url),
+            status=response.status,
+            headers={k.lower(): v for k, v in response.headers.items()},
+            text=text,
+            raw=bytes(raw),
+            elapsed=elapsed,
+            truncated=truncated,
+            request_method=current_method,
+            request_url=current_url,
+            request_headers=sent_headers,
+            request_body=sent_body,
+        )
+        if truncated:
+            self.stats.truncated_responses += 1
+            self.console.debug(
+                f"Response from {truncate(str(response.url), 120)} exceeded "
+                f"{self.max_response_bytes} bytes; analysis used a truncated body"
+            )
+        # Track for smart rate limiter
+        if self._use_smart_rate and self._smart_limiter:
+            self._smart_limiter.record_request(
+                success=response.status < 400,
+                elapsed=elapsed,
+                is_retry=False,
+            )
+        return result
 
     # -- internals --------------------------------------------------------------------
     @staticmethod
@@ -733,125 +911,15 @@ class HttpEngine:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                host = (urlsplit(url).hostname or "").lower()
-                host_semaphore = self._host_semaphores.get(host)
-                if host_semaphore is None:
-                    host_semaphore = asyncio.Semaphore(self.per_host_concurrency)
-                    self._host_semaphores[host] = host_semaphore
-                async with host_semaphore, self.semaphore:
-                    assert self.session is not None
-                    current_url, current_method = url, method
-                    current_data, current_json = data, json_body
-                    response: Any = None
-                    response_headers: Dict[str, str] = {}
-                    started = time.monotonic()
-                    sent_headers: Dict[str, str] = {}
-                    sent_body = ""
-                    for redirect_count in range(11):
-                        await self._apply_rate_limit(urlsplit(current_url).hostname or "")
-                        request_headers, sent_body = self._sent_request(
-                            current_url, headers, current_data, current_json
-                        )
-                        sent_headers = request_headers
-                        options: Dict[str, Any] = {
-                            "headers": request_headers,
-                            "data": current_data,
-                            "json": current_json,
-                            "allow_redirects": False,
-                            "timeout": self.timeout,
-                            "verify": not self.insecure,
-                        }
-                        if self.proxy:
-                            options["proxy"] = self.proxy
-                        if self.impersonate:
-                            options["impersonate"] = self.impersonate
-                        if self.http2 and CurlHttpVersion is not None:
-                            options["http_version"] = CurlHttpVersion.V2_0
-                        response = await self.session.request(
-                            current_method, current_url, **options
-                        )
-                        self.stats.requests += 1
-                        response_headers = {
-                            str(k).lower(): str(v) for k, v in response.headers.items()
-                        }
-                        location = (
-                            response_headers.get("location")
-                            or response.headers.get("Location")
-                            or ""
-                        )
-                        is_redirect = int(response.status_code) in (301, 302, 303, 307, 308) and location
-                        if not (allow_redirects and is_redirect):
-                            break
-                        response_url = str(getattr(response, "url", current_url) or current_url)
-                        next_url = urljoin(response_url, location)
-                        if not self._redirect_allowed(response_url, next_url):
-                            self.stats.redirects_blocked += 1
-                            self._close_curl_response(response)
-                            return HttpResponse(
-                                url=response_url,
-                                status=int(response.status_code),
-                                headers=response_headers,
-                                error="redirect target is outside the configured scan scope",
-                            )
-                        self._close_curl_response(response)
-                        if redirect_count == 10:
-                            return HttpResponse(url=current_url, error="too many redirects")
-                        if response.status_code == 303 or (
-                            response.status_code in (301, 302) and current_method.upper() == "POST"
-                        ):
-                            current_method, current_data, current_json = "GET", None, None
-                        current_url = next_url
-                    assert response is not None
-                    try:
-                        raw = bytes(getattr(response, "content", b"") or b"")
-                        truncated = len(raw) > self.max_response_bytes
-                        if truncated:
-                            raw = raw[: self.max_response_bytes]
-                        encoding = getattr(response, "encoding", None) or "utf-8"
-                        try:
-                            text = raw.decode(encoding, "replace")
-                        except (LookupError, RuntimeError):
-                            text = raw.decode("utf-8", "replace")
-                        elapsed = time.monotonic() - started
-                        status = int(response.status_code)
-                        result = HttpResponse(
-                            url=str(getattr(response, "url", current_url) or current_url),
-                            status=status,
-                            headers=response_headers,
-                            text=text,
-                            raw=raw,
-                            elapsed=elapsed,
-                            truncated=truncated,
-                            request_method=current_method,
-                            request_url=current_url,
-                            request_headers=sent_headers,
-                            request_body=sent_body,
-                        )
-                        if truncated:
-                            self.stats.truncated_responses += 1
-                            self.console.debug(
-                                f"Response from {truncate(result.url, 120)} exceeded "
-                                f"{self.max_response_bytes} bytes; analysis used a truncated body"
-                            )
-                        if self._use_smart_rate and self._smart_limiter:
-                            self._smart_limiter.record_request(
-                                success=status < 400, elapsed=elapsed, is_retry=False
-                            )
-                        if status in self.RETRY_STATUS and attempt < self.retries:
-                            delay = self._retry_delay(response, attempt)
-                            self.stats.blocked += 1
-                            self.console.debug(
-                                f"{method} {truncate(url, 120)} -> HTTP {status}, retrying in {delay:.1f}s"
-                            )
-                            continue
-                        self.console.debug(
-                            f"{method} {truncate(url, 120)} -> {status} ({elapsed * 1000:.0f} ms)"
-                        )
-                        if cache and cache_key:
-                            self._store_cache(cache_key, result)
-                        return result
-                    finally:
-                        self._close_curl_response(response)
+                result, retry_delay = await self._curl_attempt(
+                    method, url, headers, data, json_body, allow_redirects, attempt
+                )
+                if retry_delay is not None:
+                    delay = retry_delay
+                    continue
+                if cache and cache_key:
+                    await self._cache_put(cache_key, result)
+                return result
             except asyncio.CancelledError:
                 raise
             except CurlImpersonateError as exc:
@@ -877,9 +945,14 @@ class HttpEngine:
                 )
             except asyncio.TimeoutError:
                 delay = min(8.0, 0.6 * (2 ** attempt))
-                self.console.debug(f"{method} {truncate(url, 120)} -> timeout, retry {attempt + 1}/{self.retries}")
+                self.console.debug(
+                    f"{method} {truncate(url, 120)} -> timeout, "
+                    f"retry {attempt + 1}/{self.retries}"
+                )
                 if self._use_smart_rate and self._smart_limiter:
-                    self._smart_limiter.record_request(success=False, elapsed=delay, is_retry=True)
+                    self._smart_limiter.record_request(
+                        success=False, elapsed=delay, is_retry=True
+                    )
             except Exception as exc:
                 dns_exc = exc if isinstance(exc, socket.gaierror) else getattr(exc, "os_error", None)
                 delay = min(8.0, 0.6 * (2 ** attempt))
@@ -896,14 +969,211 @@ class HttpEngine:
                 if host:
                     self._host_failures[host] += 1
                 if self._use_smart_rate and self._smart_limiter:
-                    self._smart_limiter.record_request(success=False, elapsed=delay, is_retry=True)
+                    self._smart_limiter.record_request(
+                        success=False, elapsed=delay, is_retry=True
+                    )
         self.stats.errors += 1
         return HttpResponse(url=url, error=last_error)
+
+    async def _curl_attempt(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Dict[str, str]],
+        data: Optional[Any],
+        json_body: Optional[Dict[str, Any]],
+        allow_redirects: bool,
+        attempt: int,
+    ) -> Tuple[HttpResponse, Optional[float]]:
+        """One curl attempt; the second value is a retry delay, or ``None``."""
+        host = (urlsplit(url).hostname or "").lower()
+        host_semaphore = self._host_semaphores.get(host)
+        if host_semaphore is None:
+            host_semaphore = asyncio.Semaphore(self.per_host_concurrency)
+            self._host_semaphores[host] = host_semaphore
+        async with host_semaphore, self.semaphore:
+            assert self.session is not None
+            exchange = await self._curl_follow_redirects(
+                url, method, headers, data, json_body, allow_redirects
+            )
+            if isinstance(exchange, HttpResponse):
+                return exchange, None
+            (
+                response,
+                current_method,
+                current_url,
+                sent_headers,
+                sent_body,
+                response_headers,
+                started,
+            ) = exchange
+            try:
+                result = self._read_curl_response(
+                    response,
+                    response_headers,
+                    started,
+                    current_method,
+                    current_url,
+                    sent_headers,
+                    sent_body,
+                )
+                if result.status in self.RETRY_STATUS and attempt < self.retries:
+                    retry_delay = self._retry_delay(response, attempt)
+                else:
+                    retry_delay = None
+            finally:
+                self._close_curl_response(response)
+            if retry_delay is not None:
+                self.stats.blocked += 1
+                self.console.debug(
+                    f"{method} {truncate(url, 120)} -> HTTP {result.status}, "
+                    f"retrying in {retry_delay:.1f}s"
+                )
+                return result, retry_delay
+            self.console.debug(
+                f"{method} {truncate(url, 120)} -> {result.status} "
+                f"({result.elapsed * 1000:.0f} ms)"
+            )
+            return result, None
+
+    async def _curl_follow_redirects(
+        self,
+        url: str,
+        method: str,
+        headers: Optional[Dict[str, str]],
+        data: Optional[Any],
+        json_body: Optional[Dict[str, Any]],
+        allow_redirects: bool,
+    ) -> Any:
+        """Follow same-scope redirects; returns a tuple or a terminal HttpResponse."""
+        assert self.session is not None
+        current_url, current_method = url, method
+        current_data, current_json = data, json_body
+        response: Any = None
+        response_headers: Dict[str, str] = {}
+        started = time.monotonic()
+        sent_headers: Dict[str, str] = {}
+        sent_body = ""
+        for redirect_count in range(11):
+            await self._apply_rate_limit(urlsplit(current_url).hostname or "")
+            request_headers, sent_body = self._sent_request(
+                current_url, headers, current_data, current_json
+            )
+            sent_headers = request_headers
+            options: Dict[str, Any] = {
+                "headers": request_headers,
+                "data": current_data,
+                "json": current_json,
+                "allow_redirects": False,
+                "timeout": self.timeout,
+                "verify": not self.insecure,
+            }
+            if self.proxy:
+                options["proxy"] = self.proxy
+            if self.impersonate:
+                options["impersonate"] = self.impersonate
+            if self.http2 and CurlHttpVersion is not None:
+                options["http_version"] = CurlHttpVersion.V2_0
+            response = await self.session.request(
+                current_method, current_url, **options
+            )
+            self.stats.requests += 1
+            response_headers = {
+                str(k).lower(): str(v) for k, v in response.headers.items()
+            }
+            location = (
+                response_headers.get("location")
+                or response.headers.get("Location")
+                or ""
+            )
+            is_redirect = (
+                int(response.status_code) in (301, 302, 303, 307, 308) and location
+            )
+            if not (allow_redirects and is_redirect):
+                break
+            response_url = str(getattr(response, "url", current_url) or current_url)
+            next_url = urljoin(response_url, location)
+            if not self._redirect_allowed(response_url, next_url):
+                self.stats.redirects_blocked += 1
+                self._close_curl_response(response)
+                return HttpResponse(
+                    url=response_url,
+                    status=int(response.status_code),
+                    headers=response_headers,
+                    error="redirect target is outside the configured scan scope",
+                )
+            self._close_curl_response(response)
+            if redirect_count == 10:
+                return HttpResponse(url=current_url, error="too many redirects")
+            if response.status_code == 303 or (
+                response.status_code in (301, 302)
+                and current_method.upper() == "POST"
+            ):
+                current_method, current_data, current_json = "GET", None, None
+            current_url = next_url
+        assert response is not None
+        return (
+            response,
+            current_method,
+            current_url,
+            sent_headers,
+            sent_body,
+            response_headers,
+            started,
+        )
+
+    def _read_curl_response(
+        self,
+        response: Any,
+        response_headers: Dict[str, str],
+        started: float,
+        current_method: str,
+        current_url: str,
+        sent_headers: Dict[str, str],
+        sent_body: str,
+    ) -> HttpResponse:
+        raw = bytes(getattr(response, "content", b"") or b"")
+        truncated = len(raw) > self.max_response_bytes
+        if truncated:
+            raw = raw[: self.max_response_bytes]
+        encoding = getattr(response, "encoding", None) or "utf-8"
+        try:
+            text = raw.decode(encoding, "replace")
+        except (LookupError, RuntimeError):
+            text = raw.decode("utf-8", "replace")
+        elapsed = time.monotonic() - started
+        status = int(response.status_code)
+        result = HttpResponse(
+            url=str(getattr(response, "url", current_url) or current_url),
+            status=status,
+            headers=response_headers,
+            text=text,
+            raw=raw,
+            elapsed=elapsed,
+            truncated=truncated,
+            request_method=current_method,
+            request_url=current_url,
+            request_headers=sent_headers,
+            request_body=sent_body,
+        )
+        if truncated:
+            self.stats.truncated_responses += 1
+            self.console.debug(
+                f"Response from {truncate(result.url, 120)} exceeded "
+                f"{self.max_response_bytes} bytes; analysis used a truncated body"
+            )
+        if self._use_smart_rate and self._smart_limiter:
+            self._smart_limiter.record_request(
+                success=status < 400, elapsed=elapsed, is_retry=False
+            )
+        return result
 
     @staticmethod
     def _close_curl_response(response: Any) -> None:
         try:
             response.close()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             _LOGGER.debug("curl response close failed: %s", exc)
 
@@ -927,6 +1197,74 @@ class HttpEngine:
             # drop the oldest entry (dicts keep insertion order)
             self._cache.pop(next(iter(self._cache)), None)
         self._cache[key] = (time.monotonic() + self.cache_ttl, response)
+
+    @staticmethod
+    def _encode_cached(response: HttpResponse) -> Optional[str]:
+        """Serialise a response for a shared cache; ``None`` means skip it."""
+        try:
+            payload = {
+                "url": response.url,
+                "status": response.status,
+                "headers": response.headers,
+                "text": response.text,
+                "elapsed": response.elapsed,
+                "error": response.error,
+                "truncated": response.truncated,
+                "raw": base64.b64encode(response.raw).decode("ascii"),
+                "request_method": response.request_method,
+                "request_url": response.request_url,
+                "request_headers": response.request_headers,
+                "request_body": response.request_body,
+            }
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded.encode("utf-8", "replace")) > 900_000:
+            return None
+        return encoded
+
+    @staticmethod
+    def _decode_cached(payload: str) -> Optional[HttpResponse]:
+        try:
+            data = json.loads(payload)
+            raw = base64.b64decode(str(data.pop("raw", "") or ""))
+            response = HttpResponse(**data)
+        except Exception:
+            return None
+        response.raw = raw
+        response.from_cache = True
+        return response
+
+    async def _cache_get(self, key: str) -> Optional[HttpResponse]:
+        hit = self._cache_hit(key)
+        if hit is not None:
+            return hit
+        try:
+            payload = await self._cache_backend.get(key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("cache read failed: %s", exc)
+            return None
+        if not payload:
+            return None
+        response = self._decode_cached(payload)
+        if response is None:
+            return None
+        self._store_cache(key, response)
+        return HttpResponse(**{**response.__dict__, "from_cache": True})
+
+    async def _cache_put(self, key: str, response: HttpResponse) -> None:
+        self._store_cache(key, response)
+        encoded = self._encode_cached(response)
+        if not encoded:
+            return
+        try:
+            await self._cache_backend.set(key, encoded, self.cache_ttl)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("cache write failed: %s", exc)
 
     def peek(self, url: str) -> Optional[HttpResponse]:
         """Cached GET response for ``url`` without any network activity."""

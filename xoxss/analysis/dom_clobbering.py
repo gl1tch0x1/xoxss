@@ -3,7 +3,7 @@ DOM Clobbering detection module.
 """
 
 import re
-from typing import Dict, List
+from typing import ClassVar, Dict, List
 from dataclasses import dataclass
 from enum import Enum
 
@@ -34,7 +34,7 @@ class DOMClobberingDetector:
     """
 
     # Properties that can be clobbered
-    CLOBBERABLE_PROPERTIES = [
+    CLOBBERABLE_PROPERTIES: ClassVar = [
         'location',
         'location.href',
         'location.hash',
@@ -51,7 +51,7 @@ class DOMClobberingDetector:
     ]
 
     # Clobbering patterns
-    CLOBBERING_PATTERNS = {
+    CLOBBERING_PATTERNS: ClassVar = {
         ClobberingType.ID_CLOBBERING: [
             r'id\s*=\s*["\']({})["\']',
             r'id\s*=\s*({})',
@@ -66,7 +66,7 @@ class DOMClobberingDetector:
     }
 
     # Dangerous elements for clobbering
-    DANGEROUS_ELEMENTS = [
+    DANGEROUS_ELEMENTS: ClassVar = [
         'a',
         'img',
         'iframe',

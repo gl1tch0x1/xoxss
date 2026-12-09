@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from urllib.parse import urlsplit
 
 
@@ -386,7 +386,7 @@ class CSPAnalyzer:
     Analyzes Content-Security-Policy headers for bypass opportunities and weaknesses.
     """
 
-    DANGEROUS_VALUES = [
+    DANGEROUS_VALUES: ClassVar = [
         # --- original -----------------------------------------------------
         '*', 'unsafe-inline', 'unsafe-eval', 'data:', 'blob:', 'http:', 'https:',
 
@@ -401,12 +401,12 @@ class CSPAnalyzer:
         'localhost', '127.0.0.1', '0.0.0.0',
     ]
 
-    REQUIRED_DIRECTIVES = [
+    REQUIRED_DIRECTIVES: ClassVar = [
         'default-src',
         'script-src',
     ]
 
-    RECOMMENDED_DIRECTIVES = [
+    RECOMMENDED_DIRECTIVES: ClassVar = [
         # --- original -----------------------------------------------------
         'object-src', 'base-uri', 'form-action', 'frame-ancestors',
 
@@ -423,7 +423,7 @@ class CSPAnalyzer:
         'upgrade-insecure-requests',
     ]
 
-    BYPASS_TECHNIQUES = {
+    BYPASS_TECHNIQUES: ClassVar = {
         # =================================================================
         # --- original ----------------------------------------------------
         # =================================================================
@@ -1022,89 +1022,9 @@ class CSPAnalyzer:
                 break
 
         # Check for dangerous values
-        for directive, values in directives.items():
-            for value in values:
-                raw_val = value.strip("'\"").lower()
-                matched_dangerous = None
-                for dangerous in self.DANGEROUS_VALUES:
-                    if dangerous.endswith(':'):
-                        if raw_val in (dangerous, dangerous + '*'):
-                            matched_dangerous = dangerous
-                            break
-                    elif raw_val == dangerous or value == dangerous:
-                        matched_dangerous = dangerous
-                        break
-                if matched_dangerous:
-                    issues.append(CSPIssue(
-                        issue_type="dangerous_value",
-                        severity=(
-                            CSPSeverity.LOW
-                            if matched_dangerous == 'unsafe-inline' and strict_dynamic_trusted
-                            else CSPSeverity.HIGH
-                        ),
-                        description=(
-                            f"{directive} contains dangerous value: {matched_dangerous}"
-                            + (
-                                " (ignored because 'strict-dynamic' is active)"
-                                if matched_dangerous == 'unsafe-inline' and strict_dynamic_trusted
-                                else ""
-                            )
-                        ),
-                        directive=directive,
-                        value=value,
-                    ))
-
-                    if matched_dangerous == 'unsafe-inline':
-                        if strict_dynamic_trusted:
-                            continue
-                        bypasses.append(CSPBypass(
-                            technique=self.BYPASS_TECHNIQUES['unsafe_inline']['technique'],
-                            payload=self.BYPASS_TECHNIQUES['unsafe_inline']['payload'],
-                            description=self.BYPASS_TECHNIQUES['unsafe_inline']['description'],
-                            success_probability=0.9,
-                        ))
-                    elif matched_dangerous == 'unsafe-eval':
-                        bypasses.append(CSPBypass(
-                            technique=self.BYPASS_TECHNIQUES['unsafe_eval']['technique'],
-                            payload=self.BYPASS_TECHNIQUES['unsafe_eval']['payload'],
-                            description=self.BYPASS_TECHNIQUES['unsafe_eval']['description'],
-                            target_directive=CSPDirective.SCRIPT_SRC,
-                            confidence=0.7,
-                        ))
-                    elif matched_dangerous == '*':
-                        bypasses.append(CSPBypass(
-                            technique=self.BYPASS_TECHNIQUES['wildcard_origin']['technique'],
-                            payload=self.BYPASS_TECHNIQUES['wildcard_origin']['payload'],
-                            description=self.BYPASS_TECHNIQUES['wildcard_origin']['description'],
-                            success_probability=0.8,
-                        ))
-                    elif matched_dangerous == 'data:':
-                        bypasses.append(CSPBypass(
-                            technique=self.BYPASS_TECHNIQUES['data_uri']['technique'],
-                            payload=self.BYPASS_TECHNIQUES['data_uri']['payload'],
-                            description=self.BYPASS_TECHNIQUES['data_uri']['description'],
-                            success_probability=0.7,
-                        ))
-
+        self._collect_dangerous_values(directives, strict_dynamic_trusted, issues, bypasses)
         # Check for JSONP gadget domains
-        gadget_domains = ['ajax.googleapis.com', 'cdn.jsdelivr.net', 'cdnjs.cloudflare.com']
-        for directive, values in directives.items():
-            for value in values:
-                for gadget in gadget_domains:
-                    if _source_allows_host(value, gadget):
-                        issues.append(CSPIssue(
-                            issue_type="jsonp_gadget_domain",
-                            severity=CSPSeverity.MEDIUM,
-                            description=f"{directive} allows JSONP gadget domain: {gadget}",
-                            directive=directive,
-                            value=value,
-                        ))
-                        bypasses.append(CSPBypass(
-                            technique=self.BYPASS_TECHNIQUES['jsonp_gadget']['technique'],
-                            payload=self.BYPASS_TECHNIQUES['jsonp_gadget']['payload'],
-                            description=self.BYPASS_TECHNIQUES['jsonp_gadget']['description'],
-                            success_probability=0.6,
-                        ))
+        self._collect_jsonp_gadgets(directives, issues, bypasses)
 
         bypass_possible = len(bypasses) > 0
         high_severity = any(
@@ -1122,6 +1042,122 @@ class CSPAnalyzer:
         )
         self._cache[csp_header] = analysis
         return analysis
+
+    def _dangerous_value_match(self, value: str) -> str:
+        """Return the configured dangerous token matched by ``value``, if any."""
+        raw_val = value.strip("'\"").lower()
+        for dangerous in self.DANGEROUS_VALUES:
+            if dangerous.endswith(':'):
+                if raw_val in (dangerous, dangerous + '*'):
+                    return dangerous
+            elif raw_val == dangerous or value == dangerous:
+                return dangerous
+        return ""
+
+    def _collect_dangerous_values(
+        self,
+        directives: Dict[str, List[str]],
+        strict_dynamic_trusted: bool,
+        issues: List[CSPIssue],
+        bypasses: List[CSPBypass],
+    ) -> None:
+        for directive, values in directives.items():
+            for value in values:
+                matched_dangerous = self._dangerous_value_match(value)
+                if not matched_dangerous:
+                    continue
+                self._add_dangerous_issue(
+                    directive, value, matched_dangerous, strict_dynamic_trusted, issues
+                )
+                self._add_dangerous_bypass(matched_dangerous, strict_dynamic_trusted, bypasses)
+
+    def _add_dangerous_issue(
+        self,
+        directive: str,
+        value: str,
+        matched_dangerous: str,
+        strict_dynamic_trusted: bool,
+        issues: List[CSPIssue],
+    ) -> None:
+        ignored = matched_dangerous == 'unsafe-inline' and strict_dynamic_trusted
+        issues.append(CSPIssue(
+            issue_type="dangerous_value",
+            severity=CSPSeverity.LOW if ignored else CSPSeverity.HIGH,
+            description=(
+                f"{directive} contains dangerous value: {matched_dangerous}"
+                + (
+                    " (ignored because 'strict-dynamic' is active)"
+                    if ignored
+                    else ""
+                )
+            ),
+            directive=directive,
+            value=value,
+        ))
+
+    def _add_dangerous_bypass(
+        self,
+        matched_dangerous: str,
+        strict_dynamic_trusted: bool,
+        bypasses: List[CSPBypass],
+    ) -> None:
+        if matched_dangerous == 'unsafe-inline':
+            if strict_dynamic_trusted:
+                return
+            bypasses.append(CSPBypass(
+                technique=self.BYPASS_TECHNIQUES['unsafe_inline']['technique'],
+                payload=self.BYPASS_TECHNIQUES['unsafe_inline']['payload'],
+                description=self.BYPASS_TECHNIQUES['unsafe_inline']['description'],
+                success_probability=0.9,
+            ))
+        elif matched_dangerous == 'unsafe-eval':
+            bypasses.append(CSPBypass(
+                technique=self.BYPASS_TECHNIQUES['unsafe_eval']['technique'],
+                payload=self.BYPASS_TECHNIQUES['unsafe_eval']['payload'],
+                description=self.BYPASS_TECHNIQUES['unsafe_eval']['description'],
+                target_directive=CSPDirective.SCRIPT_SRC,
+                confidence=0.7,
+            ))
+        elif matched_dangerous == '*':
+            bypasses.append(CSPBypass(
+                technique=self.BYPASS_TECHNIQUES['wildcard_origin']['technique'],
+                payload=self.BYPASS_TECHNIQUES['wildcard_origin']['payload'],
+                description=self.BYPASS_TECHNIQUES['wildcard_origin']['description'],
+                success_probability=0.8,
+            ))
+        elif matched_dangerous == 'data:':
+            bypasses.append(CSPBypass(
+                technique=self.BYPASS_TECHNIQUES['data_uri']['technique'],
+                payload=self.BYPASS_TECHNIQUES['data_uri']['payload'],
+                description=self.BYPASS_TECHNIQUES['data_uri']['description'],
+                success_probability=0.7,
+            ))
+
+    def _collect_jsonp_gadgets(
+        self,
+        directives: Dict[str, List[str]],
+        issues: List[CSPIssue],
+        bypasses: List[CSPBypass],
+    ) -> None:
+        gadget_domains = ['ajax.googleapis.com', 'cdn.jsdelivr.net', 'cdnjs.cloudflare.com']
+        for directive, values in directives.items():
+            for value in values:
+                for gadget in gadget_domains:
+                    if not _source_allows_host(value, gadget):
+                        continue
+                    issues.append(CSPIssue(
+                        issue_type="jsonp_gadget_domain",
+                        severity=CSPSeverity.MEDIUM,
+                        description=f"{directive} allows JSONP gadget domain: {gadget}",
+                        directive=directive,
+                        value=value,
+                    ))
+                    bypasses.append(CSPBypass(
+                        technique=self.BYPASS_TECHNIQUES['jsonp_gadget']['technique'],
+                        payload=self.BYPASS_TECHNIQUES['jsonp_gadget']['payload'],
+                        description=self.BYPASS_TECHNIQUES['jsonp_gadget']['description'],
+                        success_probability=0.6,
+                    ))
 
     def suggest_bypass_payloads(
         self,
@@ -1161,7 +1197,7 @@ class CSPBypassAutomator:
     Detects and tests CSP bypass techniques across directives.
     """
 
-    BYPASS_TECHNIQUES = [
+    BYPASS_TECHNIQUES: ClassVar = [
         CSPBypass(
             technique="data_uri",
             payload_template='data:text/javascript,{m}',

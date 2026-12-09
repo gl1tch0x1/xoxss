@@ -5,11 +5,31 @@ from __future__ import annotations
 
 import html
 import json
+import os
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 
 STORED: list[str] = []
+
+
+def json_script(value: str) -> str:
+    """Embed a value as JSON inside a ``<script>`` block safely.
+
+    ``json.dumps`` alone leaves ``<`` and ``/`` literal, so a payload such as
+    ``</script>`` would terminate the script element and turn a "JSON string"
+    reflection into real markup.  Escaping those characters keeps the embedding
+    inert while remaining valid JSON.
+    """
+    encoded = json.dumps(value)
+    return (
+        encoded.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("/", "\\u002f")
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -46,12 +66,14 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(raw_path).path
         return path not in ("/forbidden", "/forbidden/search") and "forbidden" in path.lower()
 
-    def do_GET(self) -> None:
+    # One branch per fixture route; the complexity is the route table itself.
+    def do_GET(self) -> None:  # noqa: C901
         parsed = urlsplit(self.path)
         value = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
         if parsed.path == "/":
             self.respond("""<h1>XOXSS local benchmark</h1><nav>
               <a href='/reflected?q=hello'>reflected</a>
+              <a href='/reflected-footer?q=hello'>reflected (trailing markup)</a>
               <a href='/attribute?q=hello'>attribute</a>
               <a href='/script?q=hello'>script</a>
               <a href='/dom-query'>DOM query</a><a href='/dom-hash'>DOM hash</a>
@@ -61,12 +83,120 @@ class Handler(BaseHTTPRequestHandler):
               <a href='/auth'>authenticated route</a></nav>""")
         elif parsed.path == "/reflected":
             self.respond(f"<main>Search result: {value}</main>")
+        elif parsed.path == "/reflected-footer":
+            # Regression guard: the injection point is followed by real markup,
+            # which is what a dangling-markup probe captures.  A scanner must
+            # still report the reflected XSS here instead of substituting the
+            # weaker attribute-capture finding and skipping the payload corpus.
+            self.respond(
+                "<html><body>"
+                "<header><nav><a href='/'>home</a></nav></header>"
+                f"<main>Search result: {value}</main>"
+                "<footer>&copy; 2026 XOXSS benchmark. All rights reserved.</footer>"
+                "</body></html>"
+            )
         elif parsed.path == "/attribute":
             self.respond(f'<input name="q" value="{value}">')
+        elif parsed.path == "/url-attr":
+            self.respond(f'<main><a href="{value}">open</a></main>')
+        elif parsed.path == "/svg":
+            self.respond(f"<svg><desc>{value}</desc></svg>")
         elif parsed.path == "/script":
             self.respond(f"<script>window.benchmarkQuery = '{value}';</script>")
+        elif parsed.path == "/script-escaped":
+            # Negative control: the value is embedded as JSON with the HTML
+            # metacharacters escaped, so no breakout sequence survives and the
+            # value stays inside the JavaScript string.
+            self.respond(
+                f"<script>window.benchmarkQuery = {json_script(value)};</script>"
+            )
+        elif parsed.path == "/comment":
+            # Negative control: the value is escaped inside an HTML comment, so
+            # no breakout delimiter survives and the reflection stays inert.
+            self.respond(f"<!-- reflected: {html.escape(value)} --><main>ok</main>")
+        elif parsed.path == "/textarea":
+            self.respond(f"<textarea>{html.escape(value)}</textarea>")
+        elif parsed.path == "/event-data":
+            # Negative control: the value lands in a data attribute, escaped.
+            self.respond(f'<div data-x="{html.escape(value)}">safe</div>')
+        elif parsed.path == "/unreachable":
+            # Negative control: taint reaches a safe textContent sink, and the
+            # value is embedded as HTML-safe JSON, so it can neither parse as
+            # markup nor terminate the script element.
+            self.respond(
+                "<div id='sink'></div><script>"
+                f"document.getElementById('sink').textContent = {json_script(value)};"
+                "</script>"
+            )
+        elif parsed.path == "/timestamp":
+            self.respond(
+                f"<main>{html.escape(value)}</main>"
+                f"<p>rendered={int(time.time() * 1000)}</p>"
+            )
+        elif parsed.path == "/random-id":
+            self.respond(
+                f"<main>{html.escape(value)}</main><p>id={uuid.uuid4()}</p>"
+            )
+        elif parsed.path == "/personalized":
+            self.respond(
+                f"<main>{html.escape(value)}</main>"
+                f"<p>Welcome back, analyst-{uuid.uuid4().hex[:8]}</p>"
+            )
+        elif parsed.path == "/template":
+            self.respond(
+                f"<main>{html.escape(value)}</main>"
+                f"<footer>build {uuid.uuid4().hex[:6]}</footer>"
+            )
+        elif parsed.path == "/api-dom":
+            self.respond("""<main id='out'></main><script>
+              const value = new URLSearchParams(location.search).get('q');
+              fetch('/api/search?q=' + encodeURIComponent(value))
+                .then(r => r.json())
+                .then(data => { document.querySelector('#out').innerHTML = data.q; });
+            </script>""")
+        elif parsed.path == "/delayed":
+            self.respond("""<main id='out'></main><script>
+              const value = new URLSearchParams(location.search).get('q');
+              setTimeout(() => { document.querySelector('#out').innerHTML = value; }, 75);
+            </script>""")
+        elif parsed.path == "/framework":
+            self.respond("""<main id='root'></main><script>
+              function render(ctx) {
+                const value = new URLSearchParams(location.search).get('q');
+                document.querySelector('#root').innerHTML = `<section>${value}</section>`;
+              }
+              render({});
+            </script>""")
         elif parsed.path == "/escaped":
             self.respond(f"<main>Safe output: {html.escape(value)}</main>")
+        elif parsed.path == "/multi":
+            # Three independent injection points on a single endpoint.  Used to
+            # measure planner authority: with a per-endpoint investigation cap,
+            # the planner must investigate one candidate and defer the rest,
+            # while the legacy path keeps investigating every parameter.
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            name = params.get("name", [""])[0]
+            note = params.get("note", [""])[0]
+            self.respond(
+                "<main>"
+                f"<p>Search: {value}</p>"
+                f"<input name='name' value='{name}'>"
+                f"<section>{note}</section>"
+                "</main>"
+            )
+        elif parsed.path == "/self-link":
+            # Duplicate-discovery control: the page links to itself (and hosts
+            # a form GETting itself), so a crawling scan is offered the same
+            # injection point more than once.  The planner/scheduler must
+            # investigate it once and count the repeats as duplicates.
+            self.respond(
+                "<main>"
+                f"<p>Search: {value}</p>"
+                "<a href='/self-link?q=hello'>again</a>"
+                "<form method='get' action='/self-link'>"
+                "<input name='q' value='hello'><button>Go</button></form>"
+                "</main>"
+            )
         elif parsed.path == "/static":
             self.respond("<main>Static text: BENCHMARK_STATIC_TOKEN</main>")
         elif parsed.path == "/dom-query":
@@ -159,7 +289,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    import os
 
     port = int(os.environ.get("XOXSS_BENCH_PORT", "8765"))
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

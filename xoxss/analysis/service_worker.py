@@ -7,7 +7,7 @@ and client-side DOM clobbering targeting the SW registration API.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -68,7 +68,7 @@ class ServiceWorkerAnalyzer:
     # ------------------------------------------------------------------
     # XSS patterns per SW event type
     # ------------------------------------------------------------------
-    XSS_PATTERNS: Dict[SWEventType, List[str]] = {
+    XSS_PATTERNS: ClassVar[Dict[SWEventType, List[str]]] = {
 
         # --- Original ---
         SWEventType.INSTALL: [
@@ -183,7 +183,7 @@ class ServiceWorkerAnalyzer:
     # ------------------------------------------------------------------
     # Sink patterns (str-keyed; iterated elsewhere)
     # ------------------------------------------------------------------
-    SINK_PATTERNS: Dict[str, str] = {
+    SINK_PATTERNS: ClassVar[Dict[str, str]] = {
 
         # --- Original ---
         "Response": r"new\s+Response\s*\(",
@@ -251,7 +251,7 @@ class ServiceWorkerAnalyzer:
     # ------------------------------------------------------------------
     # Cache-poisoning patterns
     # ------------------------------------------------------------------
-    CACHE_POISONING_PATTERNS: List[str] = [
+    CACHE_POISONING_PATTERNS: ClassVar[List[str]] = [
         # --- Original ---
         r"event\.respondWith\s*\(",
         r"cache\.match\s*\(",
@@ -301,7 +301,7 @@ class ServiceWorkerAnalyzer:
     # ------------------------------------------------------------------
     # Exploitation payload templates
     # ------------------------------------------------------------------
-    EXPLOITATION_PAYLOADS: Dict[str, List[str]] = {
+    EXPLOITATION_PAYLOADS: ClassVar[Dict[str, List[str]]] = {
 
         # --- Original (expanded in place) ---
         "cache_poison": [

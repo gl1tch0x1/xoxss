@@ -142,6 +142,9 @@ def _probe_http(scanner: Any, args: Any, console: Any) -> Any:
         auth_state=getattr(args, "auth_state", None),
         http2=bool(getattr(args, "http2", False)),
         impersonate=getattr(args, "impersonate", None),
+        cache_url=str(getattr(args, "cache_url", "") or ""),
+        cache_ttl=float(getattr(args, "cache_ttl", 60.0) or 60.0),
+        cache_size=int(getattr(args, "cache_size", 512) or 512),
         auth_origin=scanner.target,
     )
 
@@ -249,7 +252,7 @@ def _print_coverage(console: Any, coverage: AutoCoverage, plan: Any) -> None:
     if coverage.gaps:
         console.raw("")
         for gap in coverage.gaps:
-            console.warn(f"coverage gap: {gap}", important=False)
+            console.debug(f"coverage gap: {gap}")
     console.raw("")
 
 

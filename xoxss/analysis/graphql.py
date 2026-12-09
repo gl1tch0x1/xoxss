@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 
 class GraphQLInjectionType(Enum):
@@ -66,7 +66,7 @@ class GraphQLAnalyzer:
     """
 
     # GraphQL injection patterns
-    INJECTION_PATTERNS = {
+    INJECTION_PATTERNS: ClassVar = {
         GraphQLInjectionType.QUERY_INJECTION: [
             r'query\s*\{[^}]*\{[^}]*\}[^}]*\}',
             r'mutation\s*\{[^}]*\{[^}]*\}[^}]*\}',
@@ -80,7 +80,7 @@ class GraphQLAnalyzer:
     }
 
     # Common GraphQL introspection queries
-    INTROSPECTION_QUERIES = [
+    INTROSPECTION_QUERIES: ClassVar = [
         '__schema',
         '__type',
         '__typename',
@@ -117,7 +117,7 @@ class GraphQLAnalyzer:
     """
 
     # Common XSS-susceptible GraphQL field names
-    XSS_FIELDS = [
+    XSS_FIELDS: ClassVar = [
         "description",
         "bio",
         "content",
@@ -131,7 +131,7 @@ class GraphQLAnalyzer:
     ]
 
     # Dangerous GraphQL field types
-    DANGEROUS_TYPES = [
+    DANGEROUS_TYPES: ClassVar = [
         'String',
         'HTML',
         'RichText',

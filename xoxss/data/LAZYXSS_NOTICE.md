@@ -17,6 +17,8 @@ attribution because it was explicitly requested for this project. If you
 redistribute XOXSS, verify the upstream licensing terms first or remove this
 file and use `--payload-file` / the remote SecLists corpora instead.
 
-The file is loaded only when the bundled payload pack is explicitly enabled
-(`--lazy-payloads`). It is disabled by default due to licensing ambiguity;
-use the SecLists corpus via `--payload-file` or remote sources instead.
+The pack is **enabled by default** (the scanner samples it alongside the
+curated corpus); disable it with `--no-lazy-payloads`. The upstream licence is
+still unconfirmed, so if you redistribute XOXSS, verify those terms first or
+ship without this file and use `--payload-file` (for example the SecLists
+corpus) or `--remote-payloads` instead.

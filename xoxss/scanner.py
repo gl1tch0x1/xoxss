@@ -33,13 +33,11 @@ import shlex
 import sys
 import time
 import traceback
-import warnings
-from collections import Counter
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
 from urllib.parse import (
     parse_qsl,
     urlencode,
@@ -95,7 +93,11 @@ except Exception:  # pragma: no cover - keeps the scanner importable in isolatio
     fingerprint_waf = None  # type: ignore
     looks_blocked = None  # type: ignore
 
-from xoxss.tools.external import ExternalFinding, ExternalToolkit, available_tools
+from xoxss.tools.external import ExternalFinding, ExternalToolkit
+from xoxss.tools.external import available_tools as available_tools
+from xoxss.god_mode import _god_browser_choice as _god_browser_choice
+from xoxss.god_mode import _locate_browser as _locate_browser
+from xoxss.god_mode import apply_god_preset as apply_god_preset
 
 # Recon / analysis / OOB / external-tool integration.  Imports are guarded so a
 # partially installed checkout still exposes the core scanner.
@@ -221,6 +223,17 @@ from xoxss.reports.compliance import write_compliance_report
 from xoxss.reports.html import write_html_report
 from xoxss.reports.json import write_json_report
 from xoxss.reports.markdown import write_markdown_report
+from xoxss.reports.summary import SummaryMixin
+from xoxss.scan.differential import (
+    BaselineManager,
+    BaselineRecord,
+    CandidateInvestigationPlanner,
+    CandidatePrioritizer,
+    CandidateScheduler,
+    DifferentialAnalyzer,
+    ResponseSnapshot,
+)
+from xoxss.scan.test_plan import build_test_plan
 from xoxss.scan.reflection import (
     ReflectionInfo,
     analyze_reflection,
@@ -262,7 +275,8 @@ from xoxss.core.evidence import (
     request_to_dict,
     response_excerpt,
 )
-from xoxss.core.browser import BrowserEngine, BrowserPool, PlaywrightEngine
+from xoxss.core.browser import BrowserEngine, BrowserPool, PlaywrightEngine, match_token
+from xoxss.core.protocols import BrowserLike, BrowserPoolLike
 from xoxss.core.config import ScanConfig
 from xoxss.core.finding import (
     CONFIDENCE_LEVELS,
@@ -278,6 +292,11 @@ from xoxss.core.finding import (
     enforce_finding_policy,
     reflection_confidence,
 )
+from xoxss.core.budget import BudgetLedger, BudgetLimits
+from xoxss.core.diagnostics import Diagnostics
+from xoxss.core.evidence_store import EvidenceStore
+from xoxss.core.markers import MarkerRegistry
+from xoxss.core.state_machine import FindingStateMachine
 from xoxss.core.scope import (
     Scope,
     looks_like_dangerous,
@@ -293,21 +312,17 @@ from xoxss.scan.injection import (
     build_form_html_poc,
     build_poc,
     check_vulnerable_libs,
-    default_field_value,
     endpoint_accepts_query_params,
     extract_endpoints_from_text,
     merge_query,
     replace_query_param,
 )
 from xoxss.detection.tamper import (
-    TAMPER_CHAINS,
     TAMPERS,
     apply_tamper,
 )
 from xoxss.scan.payloads import (
-    DEFAULT_PAYLOADS,
     FUZZ_PARAM_NAMES,
-    LAZY_PAYLOAD_FILE,
     PayloadEngine,
 )
 from xoxss.utils.console import (
@@ -316,10 +331,8 @@ from xoxss.utils.console import (
     Console,
     bcolors,
     briefing_rows,
-    fmt_duration,
     mark_ai_payload,
     slugify,
-    strip_ansi,
     truncate,
     unique_token,
 )
@@ -338,15 +351,21 @@ from xoxss.analysis.mutation_probe import (
 )
 from xoxss.analysis.payload_grammar import assemble_variants
 from xoxss.engine.crawler import CrawlerMixin
+from xoxss.detection.dom_static import (
+    DomScript,
+    HAS_BS4,
+    _soup,
+    extract_scripts,
+    has_dom_sink,
+    parse_form,
+    static_dom_candidates,
+)
+from xoxss.doctor import run_doctor as _run_doctor_impl
 
 try:
     from xoxss.utils import ui as _ui
 except Exception:  # pragma: no cover - standalone checkout edge case
     _ui = None
-
-if TYPE_CHECKING:  # pragma: no cover - typing only, never executed
-    # BeautifulSoup is optional at runtime but used in the helper's annotation.
-    from bs4 import BeautifulSoup as BeautifulSoupType
 
 try:  # required
     import aiohttp
@@ -356,37 +375,11 @@ except Exception:  # pragma: no cover
     aiohttp = None  # type: ignore
     HAS_AIOHTTP = False
 
-try:  # required
-    from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
-    try:
-        from bs4 import XMLParsedAsHTMLWarning
-    except ImportError:
-        XMLParsedAsHTMLWarning = None
-
-    HAS_BS4 = True
-    warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
-    if XMLParsedAsHTMLWarning is not None:
-        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-    warnings.filterwarnings("ignore", module=r"bs4(\..*)?")
-except Exception:  # pragma: no cover
-    BeautifulSoup = None  # type: ignore
-    HAS_BS4 = False
-
-
-def _soup(html_text: str) -> BeautifulSoupType:
-    """Parse HTML, raising a clear error when BeautifulSoup is unavailable."""
-    if BeautifulSoup is None:
-        raise RuntimeError("beautifulsoup4 is required: pip install -r requirements.txt")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return BeautifulSoup(html_text, "html.parser")
-
-
 DEFAULT_STATE_DIR = ".xoxss"
 
 #: Reflection contexts in which a delimiting prefix can open a real tag.  The
 #: dangling-markup probe is skipped everywhere else (JSON, URL, inert zones).
-_DANGLING_CONTEXTS = {
+_DANGLING_CONTEXTS: frozenset[str] = frozenset({
     "html",
     "attr_double",
     "attr_single",
@@ -395,175 +388,19 @@ _DANGLING_CONTEXTS = {
     "style",
     "textarea",
     "comment",
-}
+})
 
 
-# DOM analysis (static hints + runtime sink instrumentation)
-# --------------------------------------------------------------------------------------
+def fingerprint_identity(material: str) -> str:
+    """Hash credential/header material so only a fingerprint is retained.
 
-DOM_SOURCES = [
-    "document.url",
-    "document.documenturi",
-    "document.baseuri",
-    "location.hash",
-    "location.search",
-    "location.href",
-    "location.ancestororigins",
-    "document.referrer",
-    "window.name",
-    "window.opener",
-    "document.cookie",
-    "localstorage",
-    "sessionstorage",
-    "history.state",
-    "postmessage",
-    "event.data",
-    "messageevent",
-    "urlsearchparams",
-    "window.location",
-]
-
-DOM_SINKS = [
-    ("innerHTML", r"\.innerHTML\s*="),
-    ("outerHTML", r"\.outerHTML\s*="),
-    ("insertAdjacentHTML", r"insertAdjacentHTML\s*\("),
-    ("setHTMLUnsafe", r"\.setHTMLUnsafe\s*\("),
-    ("setHTML", r"\.setHTML\s*\("),
-    ("parseHTMLUnsafe", r"\.parseHTMLUnsafe\s*\("),
-    ("createContextualFragment", r"createContextualFragment\s*\("),
-    ("parseFromString", r"\.parseFromString\s*\("),
-    ("document.write", r"document\.write\s*\("),
-    ("document.writeln", r"document\.writeln\s*\("),
-    ("eval", r"\beval\s*\("),
-    ("Function", r"\bnew\s+Function\s*\("),
-    ("setTimeout", r"\bsetTimeout\s*\("),
-    ("setInterval", r"\bsetInterval\s*\("),
-    ("location.assign", r"location\.(?:assign|replace)\s*\("),
-    ("window.open", r"window\.open\s*\("),
-    ("jQuery.html", r"(?:\$|jQuery)\s*\([^)]*\)\s*\.\s*html\s*\("),
-    ("jQuery.append", r"(?:\$|jQuery)\s*\([^)]*\)\s*\.\s*(?:append|prepend|after|before)\s*\("),
-    ("jQuery.parseHTML", r"(?:\$|jQuery)\.parseHTML\s*\("),
-    ("jQuery.globalEval", r"(?:\$|jQuery)\.globalEval\s*\("),
-    ("execCommand", r"execCommand\s*\(\s*['\"]insertHTML"),
-    ("importScripts", r"importScripts\s*\("),
-    ("Worker", r"new\s+(?:Shared)?Worker\s*\("),
-    ("setAttribute", r"\.setAttribute\s*\(\s*['\"](?:href|src|srcdoc|action|formaction|style|on\w+)['\"]"),
-    ("srcdoc", r"\.srcdoc\s*="),
-]
+    Module-level so probe helpers (and test doubles that do not subclass the
+    scanner) can derive a stable point key without duplicating the hashing.
+    """
+    return hashlib.sha256((material or "anonymous").encode("utf-8", "replace")).hexdigest()[:16]
 
 
-@dataclass
-class DomScript:
-    url: str
-    content: str
-    inline: bool = True
-
-
-def extract_scripts(base_url: str, html_text: str) -> List[DomScript]:
-    if not HAS_BS4:
-        return []
-    soup = _soup(html_text)
-    scripts: List[DomScript] = []
-    for tag in soup.find_all("script"):
-        src = tag.get("src")
-        if isinstance(src, str) and src:
-            scripts.append(DomScript(url=urljoin(base_url, src), content="", inline=False))
-        elif tag.string:
-            scripts.append(DomScript(url=base_url, content=tag.string, inline=True))
-    return scripts
-
-
-def static_dom_candidates(scripts: Sequence[DomScript]) -> List[Dict[str, str]]:
-    from xoxss.analysis.framework_sinks import (
-        is_framework_internal_sink,
-        is_sanitizer_barrier,
-        is_static_or_feature_detection,
-        is_third_party_analytics,
-    )
-
-    candidates: List[Dict[str, str]] = []
-    for script in scripts:
-        content = script.content or ""
-        if not content:
-            continue
-        if is_third_party_analytics(script.url or "", content):
-            continue
-
-        for sink_name, sink_re in DOM_SINKS:
-            for match in re.finditer(sink_re, content, re.IGNORECASE):
-                snippet = re.sub(r"\s+", " ", content[max(0, match.start() - 80): match.end() + 120])
-
-                # Guard 1: Static string literal or feature-detection probe
-                if is_static_or_feature_detection(snippet):
-                    continue
-
-                # Guard 2: Framework runtime internal sink (Vue, Alpine, React, jQuery)
-                if is_framework_internal_sink(content, snippet, match.start()):
-                    continue
-
-                # Guard 3: Strict provenance & data flow binding (bounded local window)
-                local_window = content[max(0, match.start() - 300): match.end() + 120]
-                lowered_window = local_window.lower()
-
-                source = next((src for src in DOM_SOURCES if src in lowered_window), "")
-                if not source:
-                    continue
-
-                # Guard 4: Active sanitizers
-                sanitized, _ = is_sanitizer_barrier(local_window)
-                if sanitized:
-                    continue
-
-                candidates.append(
-                    {
-                        "source": source,
-                        "sink": sink_name,
-                        "script": script.url,
-                        "snippet": snippet,
-                    }
-                )
-                break  # one candidate per sink occurrence
-    return candidates
-
-
-def has_dom_sink(content: str) -> bool:
-    return any(re.search(pattern, content, re.IGNORECASE) for _, pattern in DOM_SINKS)
-
-
-# --------------------------------------------------------------------------------------
-def parse_form(form: Any, page_url: str) -> Tuple[str, str, Dict[str, FormField]]:
-    action = urljoin(page_url, form.get("action") or page_url)
-    method = (form.get("method") or "get").strip().lower()
-    fields: Dict[str, FormField] = {}
-
-    for element in form.find_all(["input", "textarea", "select"]):
-        name = element.get("name")
-        if not name:
-            continue
-        tag = element.name.lower()
-        field_type = (element.get("type") or ("text" if tag == "input" else tag)).lower()
-        if tag == "input" and field_type in ("submit", "button", "reset", "image", "file"):
-            continue
-        if tag == "input" and field_type in ("checkbox", "radio") and not element.has_attr("checked"):
-            continue
-        if tag == "select":
-            option = element.find("option", selected=True) or element.find("option")
-            value = ""
-            if option is not None:
-                value = option.get("value", option.get_text(strip=True))
-        elif tag == "textarea":
-            value = element.get_text()
-        else:
-            value = element.get("value")
-            if value is None:
-                value = default_field_value(field_type, name)
-        fields[name] = FormField(name=name, value=value, type=field_type, tag=tag)
-
-    return action, method, fields
-
-# --------------------------------------------------------------------------------------
-
-class XSSScanner(CrawlerMixin):
+class XSSScanner(CrawlerMixin, SummaryMixin):
     def __init__(
         self,
         target: str,
@@ -581,6 +418,30 @@ class XSSScanner(CrawlerMixin):
         self.args = args
         self.console = console
         self.stats = ScanStats()
+        self.run_seed = hashlib.sha256(
+            f"{self.target}|{time.time_ns()}|{os.getpid()}".encode("utf-8", "replace")
+        ).hexdigest()[:16]
+        self.markers = MarkerRegistry(self.run_seed)
+        self.finding_sm = FindingStateMachine(console=console)
+        self.differential = DifferentialAnalyzer()
+        self.baselines = BaselineManager()
+        self.prioritizer = CandidatePrioritizer()
+        self.investigation_planner = CandidateInvestigationPlanner()
+        self.diff_observations = []  # type: ignore[var-annotated]
+        self.candidate_scores = []  # type: ignore[var-annotated]
+        self.investigation_decisions = []  # type: ignore[var-annotated]
+        self.test_plans = []  # type: ignore[var-annotated]
+        self._last_decision: Any = None
+        self.outcome: str = ""
+        self.planner_enabled = not bool(getattr(args, "no_planner", False))
+        self.scheduler = CandidateScheduler(
+            max_per_endpoint=int(getattr(args, "max_investigations_per_endpoint", 0) or 0),
+            max_per_param=int(getattr(args, "max_investigations_per_parameter", 0) or 0),
+            max_consecutive_per_endpoint=int(
+                getattr(args, "max_consecutive_per_endpoint", 0) or 0
+            ),
+            console=console,
+        )
         self.scope = Scope(
             self.target,
             allow_subdomains=getattr(args, "allow_subdomains", False),
@@ -621,6 +482,22 @@ class XSSScanner(CrawlerMixin):
                 important=False,
             )
         self.state = StateStore(self.target, args.state_dir, enabled=not args.no_state, console=console)
+        evidence_root = Path(getattr(args, "state_dir", ".xoxss")) / "evidence"
+        self.evidence_store = EvidenceStore(evidence_root, console=console)
+        # Resume marker registry/run seed for deterministic correlation.
+        try:
+            saved_seed = str(self.state.extra.get("run_seed") or "")
+            if saved_seed:
+                self.run_seed = saved_seed
+                self.markers = MarkerRegistry(self.run_seed)
+            mr = self.state.extra.get("marker_registry")
+            if isinstance(mr, dict):
+                self.markers.import_state(mr)
+            saved_diffs = self.state.extra.get("diff_observations")
+            if isinstance(saved_diffs, list):
+                self.diff_observations = list(saved_diffs)[-500:]
+        except Exception:
+            pass
         # A corpus can hold thousands of entries; when several targets are scanned
         # in one run, parse it once and share the read-only engine.
         cached_payloads = getattr(args, "_payload_engine", None)
@@ -650,6 +527,47 @@ class XSSScanner(CrawlerMixin):
             getattr(args, "cookies", None),
             getattr(args, "cookie_file", None),
         )
+        # Non-reversible fingerprints for baseline equivalence.  Raw credential
+        # values never enter the key material in plaintext beyond the hash input.
+        self._auth_profile = self._fingerprint_identity(
+            "|".join(
+                [
+                    "cookies=" + ";".join(f"{k}={v}" for k, v in sorted(self._cookies.items())),
+                    "headers=" + ";".join(
+                        f"{k.lower()}={v}" for k, v in sorted(self._parse_headers(args.headers).items())
+                    ),
+                    "auth_state=" + str(getattr(args, "auth_state", "") or ""),
+                    "user_agent=" + str(getattr(args, "user_agent", "") or ""),
+                ]
+            )
+        )
+        self._session_fingerprint = self._fingerprint_identity(
+            "|".join(f"{k}={v}" for k, v in sorted(self._cookies.items()))
+        )
+        self._header_fingerprint = self._fingerprint_identity(
+            "|".join(
+                f"{k.lower()}={v}"
+                for k, v in sorted(self._parse_headers(args.headers).items())
+            )
+        )
+        self.budget = BudgetLedger(
+            BudgetLimits(
+                max_requests=int(getattr(args, "max_requests", 0) or 0),
+                max_browser_seconds=float(getattr(args, "max_browser_seconds", 0.0) or 0.0),
+                max_wall_seconds=float(getattr(args, "max_wall_seconds", 0.0) or 0.0),
+                max_oob_polls=int(getattr(args, "max_oob_polls", 0) or 0),
+                max_requests_per_host=int(
+                    getattr(args, "max_requests_per_host", 0) or 0
+                ),
+                max_requests_per_point=int(
+                    getattr(args, "max_requests_per_point", 0) or 0
+                ),
+                reserve_for_confirmation=int(
+                    getattr(args, "reserve_for_confirmation", 0) or 0
+                ),
+            ),
+            console=console,
+        )
         self.http = HttpEngine(
             console,
             self.stats,
@@ -664,16 +582,23 @@ class XSSScanner(CrawlerMixin):
             insecure=args.insecure,
             redirect_scope=self.scope.in_scope,
             max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
+            cache_url=getattr(args, "cache_url", ""),
+            cache_ttl=getattr(args, "cache_ttl", 60.0),
+            cache_size=getattr(args, "cache_size", 512),
             auth_state=getattr(args, "auth_state", None),
             http2=getattr(args, "http2", False),
             impersonate=getattr(args, "impersonate", None),
             auth_origin=self.target,
+            budget=self.budget,
         )
         
         # Enable smart rate limiting if requested
         if HAS_ADVANCED and getattr(args, 'smart_rate', False):
             self.http.enable_smart_rate(args.rate_limit or 10.0)
-        self.pool: Optional[BrowserPool] = None
+        self.pool: Optional[BrowserPoolLike] = None
+        # One ledger per run, wired to this run's stats so the counters cannot
+        # drift out of sync with it.
+        self.diagnostics = Diagnostics(self.stats)
         self.waf = WAFReport()
         self.findings: List[Finding] = []
         self._finding_keys: Set[str] = set()
@@ -715,7 +640,7 @@ class XSSScanner(CrawlerMixin):
                     if cls is not None
                 }
             except Exception as exc:
-                self.console.debug(f"Extended detectors init failed: {exc}")
+                self._detector_failed("extended_detectors", exc, stage="init")
                 self.extended_detectors = {}
         if InteractshClient is not None and getattr(args, 'interactsh', False):
             # ``--interactsh`` carries the server name (``nargs="?"``); the
@@ -764,7 +689,11 @@ class XSSScanner(CrawlerMixin):
         self.screenshot_dir = Path(args.state_dir) / "screenshots"
         self._stored_checked: Set[str] = set()
         self._stored_attempts: Dict[str, int] = {}
+        # Populated by check_stored() so _test_stored_candidate() can report the
+        # exact response that proved persistence.  Declared here so the fields
+        # exist (typed) even when the persistence check was never reached.
         self._stored_hit_response: Optional[HttpResponse] = None
+        self._stored_hit_info: Optional[ReflectionInfo] = None
         self._stored_hit_stable: bool = False
         self.mutation_findings: List[Dict[str, str]] = []
         self._mutation_probed: Set[str] = set()
@@ -843,6 +772,7 @@ class XSSScanner(CrawlerMixin):
                 api_key=getattr(args, "llm_api_key", None),
                 model=getattr(args, "llm_model", None),
                 endpoint=getattr(args, "llm_endpoint", None),
+                diagnostics=self.diagnostics,
             )
             if (HAS_HYBRID and LLMTriageEngine is not None)
             else None
@@ -853,12 +783,44 @@ class XSSScanner(CrawlerMixin):
             else None
         )
         if self.hybrid_enabled:
-            self.console.info("Hybrid detection pipeline active (CDP hooks + AST/DFG slicer + execution oracle)", important=False)
+            self.console.debug("Hybrid detection pipeline active (CDP hooks + AST/DFG slicer + execution oracle)")
         # Adaptive rate limiting is handled above via HttpEngine.enable_smart_rate(),
         # which installs an internal SmartRateLimiter and records every request;
         # replacing self.http.limiter here would bypass that mechanism.
 
     # -- setup ------------------------------------------------------------------------
+    def _marker(self, prefix: str = "x", *parts: Any) -> str:
+        """Deterministic marker for a test identity within this run.
+
+        Uses the centralized MarkerRegistry so markers are traceable and
+        collision-safe. Falls back to random unique_token only if registry fails.
+        """
+        try:
+            endpoint = str(parts[0]) if len(parts) > 0 else str(getattr(self, "target", ""))
+            parameter = str(parts[1]) if len(parts) > 1 else ""
+            stage = str(prefix or "x")
+            extra = "|".join(str(p) for p in parts[2:]) if len(parts) > 2 else ""
+            rec = self.markers.marker(endpoint=endpoint, parameter=parameter, source="scan", stage=stage, attempt=0, extra=extra)
+            return rec.marker
+        except Exception:
+            return unique_token(prefix, 10)
+
+    def _test_id(self, *parts: Any) -> str:
+        try:
+            endpoint = str(parts[0]) if len(parts) > 0 else str(getattr(self, "target", ""))
+            parameter = str(parts[1]) if len(parts) > 1 else ""
+            stage = str(parts[2]) if len(parts) > 2 else "test"
+            extra = "|".join(str(p) for p in parts[3:]) if len(parts) > 3 else ""
+            return self.markers.test_id(endpoint=endpoint, parameter=parameter, source="scan", stage=stage, attempt=0, extra=extra)
+        except Exception:
+            material = "|".join([self.run_seed, *(str(p) for p in parts)])
+            return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()[:16]
+
+    @staticmethod
+    def _fingerprint_identity(material: str) -> str:
+        """Hash credential/header material so only a fingerprint is retained."""
+        return fingerprint_identity(material)
+
     @staticmethod
     def _parse_headers(values: Optional[Sequence[str]]) -> Dict[str, str]:
         headers: Dict[str, str] = {}
@@ -975,7 +937,7 @@ class XSSScanner(CrawlerMixin):
             try:
                 result = apply_encoder_chain(result, chain)
             except Exception as exc:  # unknown encoder / transform failure
-                self.console.debug(f"Encoder chain failed: {exc}")
+                self._detector_failed("encoder_chain", exc, stage="payload generation")
         return result
 
     def _browser_factory(self) -> Any:
@@ -1087,10 +1049,10 @@ class XSSScanner(CrawlerMixin):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.console.debug(f"Prototype pollution check failed for {truncate(url, 90)}: {str(exc)[:160]}")
+            self._detector_failed("proto_pollution", exc, url=url)
 
     async def _exploit_proto_gadgets(
-        self, browser: BrowserEngine, url: str, names: Sequence[str]
+        self, browser: BrowserLike, url: str, names: Sequence[str]
     ) -> None:
         """Turn a confirmed pollution primitive into a gadget-specific XSS proof."""
         if build_proto_exploit is None:
@@ -1182,34 +1144,61 @@ class XSSScanner(CrawlerMixin):
                 )
 
             self.console.rule("recon & waf fingerprint")
-            self.waf = await WAFDetector(self.http, self.console, self.target).detect()
-            self.state.waf = list(self.waf.names)
 
-            if not self.args.no_browser:
-                self.pool = BrowserPool(self.console, self.args.browser_workers, self._browser_factory)
-                await self.pool.start()
-                browser_available = bool(self.pool.engines)
-                if self.oracle is not None:
-                    self.oracle.browser_pool = self.pool
+            async def _prepare_and_scan() -> List[str]:
+                nonlocal browser_available
+                self.waf = await WAFDetector(self.http, self.console, self.target).detect()
+                self.state.waf = list(self.waf.names)
+                if not self.args.no_browser:
+                    self.pool = BrowserPool(self.console, self.args.browser_workers, self._browser_factory)
+                    await self.pool.start()
+                    browser_available = bool(self.pool.engines)
+                    if self.oracle is not None:
+                        self.oracle.browser_pool = self.pool
+                self._status_task = asyncio.create_task(self._status_loop())
+                await self._start_oob()
+                if self.oob is not None:
+                    self._oob_task = asyncio.create_task(self._oob_loop())
+                urls = await self.prepare_urls()
+                self.stats.urls_total = len(urls)
+                self.console.event(
+                    "discovery_completed", target=self.target, urls=len(urls),
+                    endpoints=len(self.endpoints), js_files=self.stats.js_files,
+                )
+                self.console.info(f"Scanning {len(urls)} URL(s) with {self.args.threads} worker(s)")
+                self.console.rule("attack")
+                await self._scan_urls(urls)
+                return urls
 
-            self._status_task = asyncio.create_task(self._status_loop())
-            await self._start_oob()
-            if self.oob is not None:
-                self._oob_task = asyncio.create_task(self._oob_loop())
-
-            urls = await self.prepare_urls()
-            self.stats.urls_total = len(urls)
-            self.console.event(
-                "discovery_completed", target=self.target, urls=len(urls),
-                endpoints=len(self.endpoints), js_files=self.stats.js_files,
-            )
-            self.console.info(f"Scanning {len(urls)} URL(s) with {self.args.threads} worker(s)")
-            self.console.rule("attack")
-            await self._scan_urls(urls)
-            await self._run_external_findings(urls)
-            await self._drain_oob()
+            # The wall-clock deadline must bound *every* network phase, not
+            # just the attack loop: on a slow target the WAF fingerprint and
+            # URL preparation alone can consume the whole budget before
+            # _scan_urls starts.  asyncio.wait_for cancels the helper, which
+            # propagates CancelledError through WAF/prepare -> scan_url ->
+            # send_point -> HttpEngine, so no worker keeps running past it.
+            remaining = self.budget.remaining_wall_seconds()
+            urls: List[str] = []
+            if remaining is not None:
+                try:
+                    urls = await asyncio.wait_for(_prepare_and_scan(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    self._stop.set()
+                    self.outcome = "deadline_exceeded"
+                    self.console.warn(
+                        "Wall-clock deadline exceeded - cancelling workers and saving checkpoint"
+                    )
+                    self.state.extra["scan_outcome"] = self.outcome
+                    self.state.save(force=True)
+            else:
+                urls = await _prepare_and_scan()
+            if not self._stop.is_set():
+                await self._run_external_findings(urls)
+                await self._drain_oob()
+                self.outcome = "completed"
         except asyncio.CancelledError:
+            self.outcome = "cancelled"
             self.console.warn("Scan cancelled - saving checkpoint")
+            self.state.extra["scan_outcome"] = self.outcome
             self.state.save(force=True)
             raise
         finally:
@@ -1244,6 +1233,14 @@ class XSSScanner(CrawlerMixin):
                     endpoint: sorted(sources)
                     for endpoint, sources in list(self.endpoint_sources.items())[:5000]
                 }
+                if not self.outcome:
+                    self.outcome = "budget_exhausted" if self.budget.exhausted else "completed"
+                self.state.extra["scan_outcome"] = self.outcome
+                self.state.extra["scheduler"] = self.scheduler.export_state()
+                self.state.extra["candidate_scores"] = self.candidate_scores[-500:]
+                self.state.extra["investigation_decisions"] = self.investigation_decisions[-500:]
+                self.state.extra["test_plans"] = self.test_plans[-500:]
+                self.state.extra["baselines"] = self.baselines.export_state()
                 self.state.save(force=True)
             finally:
                 # Discovery and scanning can fail or be cancelled before the
@@ -1265,6 +1262,8 @@ class XSSScanner(CrawlerMixin):
         self.console.event(
             "target_completed", target=self.target, findings=len(self.findings),
             stats=asdict(self.stats), browser_available=browser_available,
+            outcome=self.outcome or "completed",
+            scheduler=self.scheduler.stats(),
         )
         return self.findings
 
@@ -1298,6 +1297,43 @@ class XSSScanner(CrawlerMixin):
                         f"Restored {restored} access-control bypass(es) from checkpoint",
                         important=False,
                     )
+        # Restore planner/scheduler execution state so deferred candidates and
+        # per-endpoint caps survive an interrupted scan.
+        try:
+            raw_sched = self.state.extra.get("scheduler")
+            if isinstance(raw_sched, dict):
+                restored = self.scheduler.import_state(raw_sched)
+                if restored:
+                    requeued = self.scheduler.requeue_deferred(
+                        reasons={
+                            "low_signal",
+                            "budget_exhausted",
+                            "skip_budget",
+                            "no_request_budget",
+                            "scheduler_rejected",
+                        }
+                    )
+                    self.console.info(
+                        f"Restored {restored} investigation candidate(s) from checkpoint"
+                        + (f" ({requeued} deferred candidate(s) re-queued)" if requeued else ""),
+                        important=False,
+                    )
+            raw_plans = self.state.extra.get("test_plans")
+            if isinstance(raw_plans, list):
+                self.test_plans = list(raw_plans)[-500:]
+            raw_decisions = self.state.extra.get("investigation_decisions")
+            if isinstance(raw_decisions, list):
+                self.investigation_decisions = list(raw_decisions)[-500:]
+            raw_scores = self.state.extra.get("candidate_scores")
+            if isinstance(raw_scores, list):
+                self.candidate_scores = list(raw_scores)[-500:]
+            raw_baselines = self.state.extra.get("baselines")
+            if isinstance(raw_baselines, dict):
+                self.baselines.import_state(raw_baselines)
+            if not self.outcome:
+                self.outcome = str(self.state.extra.get("scan_outcome") or "")
+        except Exception:
+            pass
 
     # -- 401/403 access-control bypass --------------------------------------------------
     def _bypass_result_for(self, url: str) -> Optional[Any]:
@@ -1459,7 +1495,7 @@ class XSSScanner(CrawlerMixin):
         if await manager.start():
             self.oob = manager
             self.state.extra["oob_transport"] = source.name
-            self.console.info(f"Out-of-band transport: {source.name}", important=False)
+            self.console.debug(f"Out-of-band transport: {source.name}")
         else:
             self.console.warn(
                 f"Out-of-band transport {source.name} is unavailable; callbacks will not be confirmed"
@@ -1477,6 +1513,9 @@ class XSSScanner(CrawlerMixin):
                 pass
             except asyncio.CancelledError:
                 raise
+            if self.budget is not None and not await self.budget.try_charge_oob_poll():
+                self.console.warn("OOB poll budget exhausted; stopping OOB polling", important=False)
+                return
             for hit in await self.oob.poll_once():
                 self._confirm_oob(hit)
 
@@ -1573,8 +1612,9 @@ class XSSScanner(CrawlerMixin):
     async def _drain_oob(self) -> None:
         if self.oob is None:
             return
-        for hit in await self.oob.poll_once():
-            self._confirm_oob(hit)
+        if self.budget is None or await self.budget.try_charge_oob_poll():
+            for hit in await self.oob.poll_once():
+                self._confirm_oob(hit)
         wait = float(getattr(self.args, "oob_wait", 0.0) or 0.0)
         if wait <= 0:
             return
@@ -1583,6 +1623,9 @@ class XSSScanner(CrawlerMixin):
         self.console.info(f"Waiting up to {wait:.0f}s for out-of-band callbacks", important=False)
         while time.monotonic() < deadline and not self._stop.is_set():
             await asyncio.sleep(min(interval, max(0.5, deadline - time.monotonic())))
+            if self.budget is not None and not await self.budget.try_charge_oob_poll():
+                self.console.warn("OOB poll budget exhausted; stopping OOB drain", important=False)
+                return
             for hit in await self.oob.poll_once():
                 self._confirm_oob(hit)
             if any(finding.kind == "Blind XSS (callback confirmed)" for finding in self.findings):
@@ -1604,17 +1647,21 @@ class XSSScanner(CrawlerMixin):
             max_results=max(100, self.args.max_urls),
         )
         self.external_summary = toolkit.summary()
-        self.console.info(f"External verification tools: {self.external_summary}", important=False)
+        self.console.debug(f"External verification tools: {self.external_summary}")
         findings: List[Any] = []
         try:
             findings = await toolkit.dalfox(self.target, blind=self.blind_url or "")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self.console.debug(f"dalfox failed: {exc}")
+            self._detector_failed("dalfox", exc, stage="external tool")
         try:
             sample = [self.target, *list(urls)[:20]]
             findings.extend(await toolkit.nuclei(sample, tags="xss"))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self.console.debug(f"nuclei failed: {exc}")
+            self._detector_failed("nuclei", exc, stage="external tool")
         try:
             kxss_sample = [self.target, *list(urls)[:50]]
             kxss_results = await toolkit.probe_kxss(kxss_sample)
@@ -1629,8 +1676,10 @@ class XSSScanner(CrawlerMixin):
                         severity="medium" if any(c in k_unfiltered for c in "<>'\"") else "low",
                     )
                 )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self.console.debug(f"kxss failed: {exc}")
+            self._detector_failed("kxss", exc, stage="external tool")
         try:
             if toolkit.enabled("wfuzz"):
                 from xoxss.scan.fuzzer import PARAM_WORDS
@@ -1645,8 +1694,10 @@ class XSSScanner(CrawlerMixin):
                 finally:
                     with suppress(OSError):
                         os.unlink(wf_path)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self.console.debug(f"wfuzz scan failed: {exc}")
+            self._detector_failed("wfuzz", exc, stage="external tool")
         for item in findings:
             self._record_external_finding(item)
 
@@ -1744,113 +1795,164 @@ class XSSScanner(CrawlerMixin):
                 async with self.pool.borrow() as browser:  # type: ignore[union-attr]
                     await browser.navigate(url)
                     browser_data = await browser.collect()
-                    requests = [
-                        *browser_data.get("requests", []),
-                        *getattr(browser, "observed_requests", []),
-                    ]
-                    for candidate in list(requests):
-                        if not self.scope.in_scope(candidate) or looks_like_dangerous(candidate):
-                            continue
-                        try:
-                            normalized = normalize_url(candidate)
-                        except ValueError:
-                            continue
-                        if normalized not in discovered:
-                            discovered.append(normalized)
-                            self._record_endpoint(normalized, "browser-request")
-                    for detail in browser_data.get("request_details", []):
-                        if not isinstance(detail, dict):
-                            continue
-                        endpoint = str(detail.get("url") or "")
-                        if not self.scope.in_scope(endpoint):
-                            continue
-                        try:
-                            endpoint = normalize_url(endpoint)
-                        except ValueError:
-                            continue
-                        method = str(detail.get("method") or "GET").upper()
-                        # Browser discovery can observe state-changing verbs;
-                        # only replay POST bodies, matching the scanner's
-                        # existing form workflow and avoiding accidental PUT/
-                        # PATCH/DELETE mutations during discovery.
-                        if method != "POST":
-                            continue
-                        body_text = str(detail.get("post_data") or "")[:16000]
-                        content_type = str(detail.get("content_type") or "").lower()
-                        if not body_text:
-                            continue
-                        body: Dict[str, Any] = {}
-                        is_json = "json" in content_type or body_text.lstrip().startswith("{")
-                        if is_json:
-                            try:
-                                parsed_body = json.loads(body_text)
-                                if isinstance(parsed_body, dict):
-                                    body = parsed_body
-                            except (TypeError, ValueError):
-                                continue
-                        else:
-                            body = dict(parse_qsl(body_text, keep_blank_values=True))
-                            if not body:
-                                continue
-                        if is_json:
-                            def leaves(value: Any, path: Tuple[str, ...] = (), depth: int = 0) -> List[Tuple[Tuple[str, ...], Any]]:
-                                if depth >= 12:
-                                    return []
-                                if isinstance(value, dict):
-                                    return [item for key, child in value.items() for item in leaves(child, (*path, str(key)), depth + 1)]
-                                if isinstance(value, list):
-                                    return [item for index, child in enumerate(value[:100]) for item in leaves(child, (*path, str(index)), depth + 1)]
-                                return [(path, value)] if isinstance(value, (str, int, float, bool)) else []
-
-                            for json_path, value in leaves(body):
-                                if not json_path:
-                                    continue
-                                point = InjectionPoint(
-                                    url=endpoint, method=method, param=".".join(json_path), value=str(value),
-                                    source="json", page_url=url, json_body=dict(body),
-                                    content_type="application/json", extra={"json_path": list(json_path)},
-                                )
-                                candidates = self._browser_points.setdefault(endpoint, [])
-                                if all(existing.key() != point.key() for existing in candidates):
-                                    candidates.append(point)
-                        else:
-                            for parameter, value in body.items():
-                                if not isinstance(value, (str, int, float, bool)):
-                                    continue
-                                fields = {
-                                    str(name): FormField(name=str(name), value=str(field_value))
-                                    for name, field_value in body.items()
-                                }
-                                point = InjectionPoint(
-                                    url=endpoint, method=method, param=str(parameter), value=str(value),
-                                    source="form", page_url=url, fields=fields,
-                                    content_type=content_type or "application/x-www-form-urlencoded",
-                                )
-                                candidates = self._browser_points.setdefault(endpoint, [])
-                                if all(existing.key() != point.key() for existing in candidates):
-                                    candidates.append(point)
+                    observed = getattr(browser, "observed_requests", [])
+                    self._ingest_browser_traffic(browser_data, observed, url, discovered)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.console.debug(f"Browser route discovery failed for {truncate(url, 120)}: {exc}")
+                self._detector_failed(
+                    "browser_discovery", exc, stage="route discovery", url=url
+                )
         if discovered:
             self.state.extra["browser_discovered_requests"] = discovered[:5000]
-            self.console.info(f"Browser observed {len(discovered)} in-scope route/API URL(s)", important=False)
+            self.console.debug(f"Browser observed {len(discovered)} in-scope route/API URL(s)")
         return discovered
+
+    def _ingest_browser_traffic(
+        self,
+        browser_data: Dict[str, Any],
+        observed: Sequence[str],
+        page_url: str,
+        discovered: List[str],
+    ) -> None:
+        """Merge observed navigation and API traffic into the endpoint set."""
+        for candidate in [*browser_data.get("requests", []), *observed]:
+            normalized = self._normalize_browser_url(candidate)
+            if normalized is None or normalized in discovered:
+                continue
+            discovered.append(normalized)
+            self._record_endpoint(normalized, "browser-request")
+        for detail in browser_data.get("request_details", []):
+            if isinstance(detail, dict):
+                self._ingest_browser_detail(detail, page_url)
+
+    def _normalize_browser_url(self, candidate: Any) -> Optional[str]:
+        """Return an in-scope, normalized URL (skips dangerous schemes)."""
+        if not isinstance(candidate, str):
+            return None
+        if not self.scope.in_scope(candidate) or looks_like_dangerous(candidate):
+            return None
+        try:
+            return normalize_url(candidate)
+        except ValueError:
+            return None
+
+    def _ingest_browser_detail(self, detail: Dict[str, Any], page_url: str) -> None:
+        """Turn one observed POST into JSON/form injection points."""
+        endpoint = self._normalize_browser_url(detail.get("url"))
+        if endpoint is None:
+            return
+        method = str(detail.get("method") or "GET").upper()
+        # Browser discovery can observe state-changing verbs; only replay POST
+        # bodies, matching the scanner's existing form workflow and avoiding
+        # accidental PUT/PATCH/DELETE mutations during discovery.
+        if method != "POST":
+            return
+        body_text = str(detail.get("post_data") or "")[:16000]
+        if not body_text:
+            return
+        content_type = str(detail.get("content_type") or "").lower()
+        body, is_json = self._parse_browser_body(body_text, content_type)
+        if body is None:
+            return
+        if is_json:
+            self._add_browser_json_points(endpoint, method, body, page_url)
+        else:
+            self._add_browser_form_points(endpoint, method, body, content_type, page_url)
+
+    @staticmethod
+    def _parse_browser_body(
+        body_text: str, content_type: str
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Parse a POST body into a mapping; ``(None, _)`` means unusable."""
+        is_json = "json" in content_type or body_text.lstrip().startswith("{")
+        if is_json:
+            try:
+                parsed_body = json.loads(body_text)
+            except (TypeError, ValueError):
+                return None, True
+            if not isinstance(parsed_body, dict):
+                return None, True
+            return parsed_body, True
+        body = dict(parse_qsl(body_text, keep_blank_values=True))
+        return (body or None), False
+
+    @classmethod
+    def _json_leaves(
+        cls,
+        value: Any,
+        path: Tuple[str, ...] = (),
+        depth: int = 0,
+    ) -> List[Tuple[Tuple[str, ...], Any]]:
+        """Flatten nested JSON into ``(path, scalar)`` pairs (bounded)."""
+        if depth >= 12:
+            return []
+        if isinstance(value, dict):
+            return [
+                item
+                for key, child in value.items()
+                for item in cls._json_leaves(child, (*path, str(key)), depth + 1)
+            ]
+        if isinstance(value, list):
+            return [
+                item
+                for index, child in enumerate(value[:100])
+                for item in cls._json_leaves(child, (*path, str(index)), depth + 1)
+            ]
+        if isinstance(value, (str, int, float, bool)):
+            return [(path, value)]
+        return []
+
+    def _add_browser_json_points(
+        self,
+        endpoint: str,
+        method: str,
+        body: Dict[str, Any],
+        page_url: str,
+    ) -> None:
+        for json_path, value in self._json_leaves(body):
+            if not json_path:
+                continue
+            point = InjectionPoint(
+                url=endpoint, method=method, param=".".join(json_path), value=str(value),
+                source="json", page_url=page_url, json_body=dict(body),
+                content_type="application/json", extra={"json_path": list(json_path)},
+            )
+            self._add_browser_point(endpoint, point)
+
+    def _add_browser_form_points(
+        self,
+        endpoint: str,
+        method: str,
+        body: Dict[str, Any],
+        content_type: str,
+        page_url: str,
+    ) -> None:
+        fields = {
+            str(name): FormField(name=str(name), value=str(field_value))
+            for name, field_value in body.items()
+        }
+        for parameter, value in body.items():
+            if not isinstance(value, (str, int, float, bool)):
+                continue
+            point = InjectionPoint(
+                url=endpoint, method=method, param=str(parameter), value=str(value),
+                source="form", page_url=page_url, fields=fields,
+                content_type=content_type or "application/x-www-form-urlencoded",
+            )
+            self._add_browser_point(endpoint, point)
+
+    def _add_browser_point(self, endpoint: str, point: InjectionPoint) -> None:
+        candidates = self._browser_points.setdefault(endpoint, [])
+        if all(existing.key() != point.key() for existing in candidates):
+            candidates.append(point)
 
     async def recon_seeds(self) -> List[str]:
         """Run optional passive/active reconnaissance and return extra URLs."""
         if not HAS_RECON:
             return []
-        subdomain_mode = bool(getattr(self.args, "subdomains", False)) or int(
-            getattr(self.args, "subdomain_brute", 0) or 0
-        ) > 0
-        passive_mode = bool(getattr(self.args, "passive_urls", False))
-        openapi_mode = bool(getattr(self.args, "openapi", False))
-        fuzz_mode = bool(getattr(self.args, "fuzz_paths", False))
-        mine_mode = bool(getattr(self.args, "mine_params", False))
-        external_mode = bool(getattr(self.args, "external_tools", False))
-        if not (subdomain_mode or passive_mode or openapi_mode or fuzz_mode or mine_mode or external_mode):
+        modes = self._recon_modes()
+        if not any(modes.values()):
             return []
 
         parts = urlsplit(self.target)
@@ -1859,198 +1961,269 @@ class XSSScanner(CrawlerMixin):
         scheme = parts.scheme or "https"
         extra: List[str] = []
 
-        if subdomain_mode and SubdomainFinder is not None:
-            try:
-                finder = SubdomainFinder(
-                    self.http,
-                    self.console,
-                    timeout=max(8.0, self.args.timeout),
-                    limit=max(100, self.args.max_urls * 2),
-                )
-                report = await finder.enumerate(
-                    domain, brute_limit=max(0, int(getattr(self.args, "subdomain_brute", 0) or 0))
-                )
-                self.subdomains = list(report.resolved)
-                self.stats.subdomains = len(self.subdomains)
-                self.state.extra["subdomains"] = self.subdomains[:5000]
-                extra.extend(
-                    urlunsplit((scheme, sub, "/", "", "")) for sub in self.subdomains
-                )
-                for error in report.errors[:5]:
-                    self.console.debug(f"Subdomain source error: {error}")
-            except Exception as exc:
-                self._record_recon_error("subdomain enumeration", exc)
+        if modes["subdomains"] and SubdomainFinder is not None:
+            extra.extend(await self._recon_subdomains(domain, scheme))
+        if modes["passive"] and PassiveURLCollector is not None:
+            extra.extend(await self._recon_passive(domain))
+        if modes["openapi"] and OpenAPIFinder is not None:
+            extra.extend(await self._recon_openapi())
+        if modes["fuzz"] and DirFuzzer is not None:
+            extra.extend(await self._recon_fuzz())
+        if modes["mine"] and ParameterMiner is not None:
+            extra.extend(await self._recon_mine())
+        if modes["external"] and ExternalToolkit is not None:
+            extra.extend(await self._recon_external(domain, scheme))
 
-        if passive_mode and PassiveURLCollector is not None:
-            try:
-                collector = PassiveURLCollector(
-                    self.http,
-                    self.console,
-                    timeout=max(10.0, self.args.timeout),
-                    limit=max(100, self.args.max_urls * 3),
-                )
-                report = await collector.collect(
-                    domain, scope_filter=self.scope.in_scope
-                )
-                self.passive_urls = list(report.urls)
-                self.stats.passive_urls = len(self.passive_urls)
-                self.stats.discovered_params = max(
-                    self.stats.discovered_params, len(report.parameters)
-                )
-                self.state.extra["passive_urls"] = self.passive_urls[:5000]
-                self.state.extra["passive_parameters"] = report.parameters[:2000]
-                extra.extend(self.passive_urls)
-                for error in report.errors[:5]:
-                    self.console.debug(f"Passive URL source error: {error}")
-            except Exception as exc:
-                self._record_recon_error("passive URL collection", exc)
+        return self._finalize_recon(extra)
 
-        if openapi_mode and OpenAPIFinder is not None:
-            try:
-                finder = OpenAPIFinder(
-                    self.http, self.console, timeout=max(5.0, self.args.timeout)
-                )
-                operations = await finder.discover(self.target)
-                self.api_operations = list(operations)
-                self.state.extra["openapi_operations"] = [
-                    operation.to_dict() for operation in operations[:500]
-                ]
-                extra.extend(operation.url for operation in operations)
-                if operations:
-                    self.console.info(
-                        f"OpenAPI: {len(operations)} operation(s) discovered", important=False
-                    )
-            except Exception as exc:
-                self._record_recon_error("OpenAPI discovery", exc)
+    def _recon_modes(self) -> Dict[str, bool]:
+        """Which optional recon sources the operator requested."""
+        return {
+            "subdomains": bool(getattr(self.args, "subdomains", False))
+            or int(getattr(self.args, "subdomain_brute", 0) or 0) > 0,
+            "passive": bool(getattr(self.args, "passive_urls", False)),
+            "openapi": bool(getattr(self.args, "openapi", False)),
+            "fuzz": bool(getattr(self.args, "fuzz_paths", False)),
+            "mine": bool(getattr(self.args, "mine_params", False)),
+            "external": bool(getattr(self.args, "external_tools", False)),
+        }
 
-        if fuzz_mode and DirFuzzer is not None:
-            try:
-                fuzzer = DirFuzzer(
-                    self.http,
-                    self.console,
-                    wordlist=getattr(self.args, "endpoint_wordlist", None),
-                    extensions=tuple(getattr(self.args, "fuzz_extensions", None) or ("",)),
-                    concurrency=min(10, max(1, self.args.concurrency)),
-                    limit=min(500, max(50, self.args.max_urls)),
-                    timeout=max(5.0, self.args.timeout),
-                )
-                fuzz_results = await fuzzer.discover(
-                    self.target,
-                    recursive=bool(getattr(self.args, "fuzz_recursive", False)),
-                    max_depth=max(1, int(getattr(self.args, "crawl_depth", 3) or 3)),
-                )
-                self.stats.fuzzed_paths = len(fuzz_results)
-                self.state.extra["fuzz_results"] = [
-                    item.to_dict() for item in fuzz_results[:2000]
-                ]
-                for fuzz_result in fuzz_results:
-                    extra.append(fuzz_result.url)
-                    self._record_endpoint(fuzz_result.url, "fuzz")
-            except Exception as exc:
-                self._record_recon_error("path fuzzing", exc)
-
-        if mine_mode and ParameterMiner is not None:
-            try:
-                miner = ParameterMiner(
-                    self.http,
-                    self.console,
-                    marker=unique_token("p", 6),
-                    concurrency=min(8, max(1, self.args.concurrency)),
-                    timeout=max(5.0, self.args.timeout),
-                )
-                names = list(PARAM_WORDS)[
-                    : max(1, int(getattr(self.args, "fuzz_param_limit", 10)) * 4)
-                ]
-                # Mine every known parameterised URL, not only the seed: the
-                # passive collector usually supplies the interesting ones.
-                mine_targets: List[str] = [self.target]
-                for candidate in self.passive_urls:
-                    if "?" in candidate and self.scope.in_scope(candidate):
-                        mine_targets.append(candidate)
-                mine_targets = list(dict.fromkeys(mine_targets))[
-                    : max(1, min(25, int(getattr(self.args, "max_param_targets", 100) or 100)))
-                ]
-                discovered = await miner.mine(mine_targets, names)
-                self.stats.discovered_params = max(
-                    self.stats.discovered_params, len(discovered)
-                )
-                self.state.extra["mined_parameters"] = [
-                    item.to_dict() for item in discovered[:2000]
-                ]
-                for item in discovered:
-                    self._mined_params.setdefault(item.url, []).append(item.name)
-                    separator = "&" if "?" in item.url else "?"
-                    extra.append(f"{item.url}{separator}{item.name}=1")
-            except Exception as exc:
-                self._record_recon_error("parameter mining", exc)
-
-        if external_mode and ExternalToolkit is not None:
-            toolkit = ExternalToolkit(
+    async def _recon_subdomains(self, domain: str, scheme: str) -> List[str]:
+        self.console.rule("subdomain enumeration")
+        try:
+            assert SubdomainFinder is not None
+            finder = SubdomainFinder(
+                self.http,
                 self.console,
-                timeout=max(30.0, self.args.timeout * 6),
-                max_results=max(100, self.args.max_urls * 2),
+                timeout=max(8.0, self.args.timeout),
+                limit=max(100, self.args.max_urls * 2),
             )
-            self.external_summary = toolkit.summary()
-            self.console.info(
-                f"External recon tools: {self.external_summary}", important=False
+            report = await finder.enumerate(
+                domain, brute_limit=max(0, int(getattr(self.args, "subdomain_brute", 0) or 0))
             )
-            hosts = await self._recon_call("external subdomain enumeration", toolkit.subdomains(domain), [])
-            if hosts:
-                live = await self._recon_call("external live-host probing", toolkit.live_hosts(hosts), [])
-                discovered_hosts = live or [
-                    urlunsplit((scheme, hostname, "/", "", "")) for hostname in hosts
-                ]
-                for url in discovered_hosts:
-                    hostname = urlsplit(url).hostname or ""
-                    if hostname and hostname not in self.subdomains:
-                        self.subdomains.append(hostname)
-                self.stats.subdomains = len(self.subdomains)
-                self.state.extra["subdomains"] = self.subdomains[:5000]
-                extra.extend(discovered_hosts)
-            urls = await self._recon_call("external URL collection", toolkit.urls(domain), [])
-            extra.extend(urls)
-            crawl = await self._recon_call(
-                "external browser-aware crawling",
-                toolkit.crawl(self.target, depth=min(3, max(1, self.args.crawl_depth))),
-                None,
+            self.subdomains = sorted(list(report.resolved))
+            self.stats.subdomains = len(self.subdomains)
+            self.state.extra["subdomains"] = self.subdomains[:5000]
+            self.console.ok(
+                f"Subdomain enumeration complete: {len(self.subdomains)} subdomain(s) discovered"
             )
-            if crawl is not None:
-                extra.extend(crawl.urls)
-            parameter_targets = list(dict.fromkeys(
-                [self.target, *(url for url in self.passive_urls if self.scope.in_scope(url))]
-            ))[: max(1, int(getattr(self.args, "max_param_targets", 100)))]
-            discovered_parameters = await self._recon_call(
-                "external parameter discovery", toolkit.parameters(parameter_targets), {}
-            )
-            external_parameter_state: Dict[str, List[str]] = {}
-            for endpoint, names in discovered_parameters.items():
-                if not self.scope.in_scope(endpoint):
-                    continue
-                if HAS_PARAM_AUDIT and ParameterHarvester is not None:
-                    parameter_report = ParameterHarvester(
-                        self.http, self.console, limit=max(1, self.args.max_urls)
-                    ).from_names(endpoint, names, source="arjun/x8")
-                    names = [candidate.name for candidate in parameter_report.candidates]
-                self._mined_params.setdefault(endpoint, []).extend(names)
-                self._mined_params[endpoint] = list(dict.fromkeys(self._mined_params[endpoint]))
-                for name in names:
-                    if name not in self.discovered_param_names:
-                        self.discovered_param_names.append(name)
-                external_parameter_state[endpoint] = names
-                extra.append(endpoint)
-            if external_parameter_state:
-                self.stats.discovered_params += sum(
-                    len(names) for names in external_parameter_state.values()
-                )
-                self.state.extra["external_parameters"] = external_parameter_state
-                self.console.info(
-                    f"External parameter discovery: "
-                    f"{sum(len(names) for names in external_parameter_state.values())} name(s) "
-                    f"across {len(external_parameter_state)} endpoint(s)",
-                    important=False,
-                )
-            self.state.extra["external_tools"] = self.external_summary
+            for error in report.errors[:5]:
+                self.console.debug(f"Subdomain source error: {error}")
+            return [urlunsplit((scheme, sub, "/", "", "")) for sub in self.subdomains]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("subdomain enumeration", exc)
+            return []
 
+    async def _recon_passive(self, domain: str) -> List[str]:
+        self.console.rule("passive url collection")
+        try:
+            assert PassiveURLCollector is not None
+            collector = PassiveURLCollector(
+                self.http,
+                self.console,
+                timeout=max(10.0, self.args.timeout),
+                limit=max(100, self.args.max_urls * 3),
+            )
+            report = await collector.collect(domain, scope_filter=self.scope.in_scope)
+            self.passive_urls = sorted(list(report.urls))
+            self.stats.passive_urls = len(self.passive_urls)
+            self.stats.discovered_params = max(
+                self.stats.discovered_params, len(report.parameters)
+            )
+            self.state.extra["passive_urls"] = self.passive_urls[:5000]
+            self.state.extra["passive_parameters"] = report.parameters[:2000]
+            self.console.ok(
+                f"Passive URL collection complete: {len(self.passive_urls)} URL(s), "
+                f"{len(report.parameters)} parameter(s) discovered"
+            )
+            for error in report.errors[:5]:
+                self.console.debug(f"Passive URL source error: {error}")
+            return list(self.passive_urls)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("passive URL collection", exc)
+            return []
+
+    async def _recon_openapi(self) -> List[str]:
+        self.console.rule("openapi discovery")
+        try:
+            assert OpenAPIFinder is not None
+            finder = OpenAPIFinder(
+                self.http, self.console, timeout=max(5.0, self.args.timeout)
+            )
+            operations = await finder.discover(self.target)
+            self.api_operations = list(operations)
+            self.state.extra["openapi_operations"] = [
+                operation.to_dict() for operation in operations[:500]
+            ]
+            if operations:
+                self.console.ok(
+                    f"OpenAPI discovery complete: {len(operations)} operation(s) discovered"
+                )
+            return [operation.url for operation in operations]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("OpenAPI discovery", exc)
+            return []
+
+    async def _recon_fuzz(self) -> List[str]:
+        self.console.rule("path fuzzing")
+        try:
+            assert DirFuzzer is not None
+            fuzzer = DirFuzzer(
+                self.http,
+                self.console,
+                wordlist=getattr(self.args, "endpoint_wordlist", None),
+                extensions=tuple(getattr(self.args, "fuzz_extensions", None) or ("",)),
+                concurrency=min(10, max(1, self.args.concurrency)),
+                limit=min(500, max(50, self.args.max_urls)),
+                timeout=max(5.0, self.args.timeout),
+            )
+            fuzz_results = await fuzzer.discover(
+                self.target,
+                recursive=bool(getattr(self.args, "fuzz_recursive", False)),
+                max_depth=max(1, int(getattr(self.args, "crawl_depth", 3) or 3)),
+            )
+            self.stats.fuzzed_paths = len(fuzz_results)
+            self.state.extra["fuzz_results"] = [
+                item.to_dict() for item in fuzz_results[:2000]
+            ]
+            for fuzz_result in fuzz_results:
+                self._record_endpoint(fuzz_result.url, "fuzz")
+            self.console.ok(
+                f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered"
+            )
+            return [fuzz_result.url for fuzz_result in fuzz_results]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("path fuzzing", exc)
+            return []
+
+    async def _recon_mine(self) -> List[str]:
+        self.console.rule("parameter mining")
+        try:
+            assert ParameterMiner is not None
+            miner = ParameterMiner(
+                self.http,
+                self.console,
+                marker=unique_token("p", 6),
+                concurrency=min(8, max(1, self.args.concurrency)),
+                timeout=max(5.0, self.args.timeout),
+            )
+            names = list(PARAM_WORDS)[
+                : max(1, int(getattr(self.args, "fuzz_param_limit", 10)) * 4)
+            ]
+            # Mine every known parameterised URL, not only the seed: the passive
+            # collector usually supplies the interesting ones.
+            mine_targets: List[str] = [self.target]
+            for candidate in self.passive_urls:
+                if "?" in candidate and self.scope.in_scope(candidate):
+                    mine_targets.append(candidate)
+            mine_targets = list(dict.fromkeys(mine_targets))[
+                : max(1, min(25, int(getattr(self.args, "max_param_targets", 100) or 100)))
+            ]
+            discovered = await miner.mine(mine_targets, names)
+            self.stats.discovered_params = max(
+                self.stats.discovered_params, len(discovered)
+            )
+            self.state.extra["mined_parameters"] = [
+                item.to_dict() for item in discovered[:2000]
+            ]
+            mined_urls: List[str] = []
+            for item in discovered:
+                self._mined_params.setdefault(item.url, []).append(item.name)
+                separator = "&" if "?" in item.url else "?"
+                mined_urls.append(f"{item.url}{separator}{item.name}=1")
+            self.console.ok(
+                f"Parameter mining complete: {len(discovered)} parameter(s) discovered"
+            )
+            return mined_urls
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("parameter mining", exc)
+            return []
+
+    async def _recon_external(self, domain: str, scheme: str) -> List[str]:
+        extra: List[str] = []
+        toolkit = ExternalToolkit(
+            self.console,
+            timeout=max(30.0, self.args.timeout * 6),
+            max_results=max(100, self.args.max_urls * 2),
+        )
+        self.external_summary = toolkit.summary()
+        self.console.info(
+            f"External recon tools: {self.external_summary}", important=False
+        )
+        hosts = await self._recon_call(
+            "external subdomain enumeration", toolkit.subdomains(domain), []
+        )
+        if hosts:
+            live = await self._recon_call(
+                "external live-host probing", toolkit.live_hosts(hosts), []
+            )
+            discovered_hosts = live or [
+                urlunsplit((scheme, hostname, "/", "", "")) for hostname in hosts
+            ]
+            for url in discovered_hosts:
+                hostname = urlsplit(url).hostname or ""
+                if hostname and hostname not in self.subdomains:
+                    self.subdomains.append(hostname)
+            self.stats.subdomains = len(self.subdomains)
+            self.state.extra["subdomains"] = self.subdomains[:5000]
+            extra.extend(discovered_hosts)
+        urls = await self._recon_call("external URL collection", toolkit.urls(domain), [])
+        extra.extend(urls)
+        crawl = await self._recon_call(
+            "external browser-aware crawling",
+            toolkit.crawl(self.target, depth=min(3, max(1, self.args.crawl_depth))),
+            None,
+        )
+        if crawl is not None:
+            extra.extend(crawl.urls)
+        parameter_targets = list(dict.fromkeys(
+            [self.target, *(url for url in self.passive_urls if self.scope.in_scope(url))]
+        ))[: max(1, int(getattr(self.args, "max_param_targets", 100)))]
+        discovered_parameters = await self._recon_call(
+            "external parameter discovery", toolkit.parameters(parameter_targets), {}
+        )
+        external_parameter_state: Dict[str, List[str]] = {}
+        for endpoint, names in discovered_parameters.items():
+            if not self.scope.in_scope(endpoint):
+                continue
+            if HAS_PARAM_AUDIT and ParameterHarvester is not None:
+                parameter_report = ParameterHarvester(
+                    self.http, self.console, limit=max(1, self.args.max_urls)
+                ).from_names(endpoint, names, source="arjun/x8")
+                names = [candidate.name for candidate in parameter_report.candidates]
+            self._mined_params.setdefault(endpoint, []).extend(names)
+            self._mined_params[endpoint] = list(dict.fromkeys(self._mined_params[endpoint]))
+            for name in names:
+                if name not in self.discovered_param_names:
+                    self.discovered_param_names.append(name)
+            external_parameter_state[endpoint] = names
+            extra.append(endpoint)
+        if external_parameter_state:
+            self.stats.discovered_params += sum(
+                len(names) for names in external_parameter_state.values()
+            )
+            self.state.extra["external_parameters"] = external_parameter_state
+            self.console.info(
+                f"External parameter discovery: "
+                f"{sum(len(names) for names in external_parameter_state.values())} name(s) "
+                f"across {len(external_parameter_state)} endpoint(s)",
+                important=False,
+            )
+        self.state.extra["external_tools"] = self.external_summary
+        return extra
+
+    def _finalize_recon(self, extra: Sequence[str]) -> List[str]:
+        """Normalize, scope-check and deduplicate recon results."""
         result: List[str] = []
         seen: Set[str] = set()
         for url in extra:
@@ -2105,91 +2278,110 @@ class XSSScanner(CrawlerMixin):
         response = await self.http.get(url, cache=True)
         if response.error or not response.text or len(response.text) > 2_000_000:
             return []
-        
-        # Check for vulnerable JavaScript libraries
-        if getattr(self.args, "check_libs", True):
-            vulns = check_vulnerable_libs(url, response.text)
-            for vuln in vulns:
-                if vuln not in self.vulnerable_libs:
-                    self.vulnerable_libs.append(vuln)
-                    self.console.warn(
-                        f"Vulnerable library: {vuln.name} {vuln.version} ({vuln.severity}) - {vuln.cve} @ {truncate(vuln.url, 80)}"
-                    )
-        
-        # Advanced: Mutation XSS detection
-        if HAS_ADVANCED and getattr(self.args, 'mxss', False):
+
+        self._note_vulnerable_libs(url, response.text)
+        if HAS_ADVANCED and getattr(self.args, "mxss", False):
             await self._detect_mxss(url, response.text)
-        
-        # Advanced: Prototype pollution detection
-        if HAS_ADVANCED and getattr(self.args, 'proto_pollution', False):
+        if HAS_ADVANCED and getattr(self.args, "proto_pollution", False):
             await self._detect_proto_pollution(url, response.text)
-
-        # Framework-specific payload augmentation: register bypass templates
-        # (with the {m} marker preserved) only for the framework actually
-        # detected in this bundle, so the corpus grows without adding noise to
-        # sites that do not use it.
         if HAS_ADVANCED:
-            try:
-                from xoxss.analysis.framework_sinks import FrameworkSinkExploiter
-
-                exploiter = FrameworkSinkExploiter()
-                framework = exploiter.detect_framework(response.text)
-            except Exception as exc:
-                self.console.debug(f"Framework detection failed for {url}: {exc}")
-            else:
-                if framework is not None:
-                    self.detected_frameworks.add(framework.value)
-                    added = 0
-                    for bypass in exploiter.get_bypasses(framework):
-                        if "{m}" not in bypass.payload_template:
-                            continue
-                        if self.payloads._register("html", bypass.payload_template):
-                            added += 1
-                    if added:
-                        self.payloads._lazy_pool_cache.clear()
-                        self.console.debug(
-                            f"Framework {framework.value}: registered {added} bypass payload(s) from {url}"
-                        )
+            self._augment_framework_payloads(url, response.text)
 
         self.stats.js_files += 1
+        return self._collect_js_endpoints(url, response.text)
+
+    def _note_vulnerable_libs(self, url: str, text: str) -> None:
+        """Record vulnerable JS libraries once, with a bounded console line."""
+        if not getattr(self.args, "check_libs", True):
+            return
+        for vuln in check_vulnerable_libs(url, text):
+            if vuln in self.vulnerable_libs:
+                continue
+            self.vulnerable_libs.append(vuln)
+            self.console.warn(
+                f"Vulnerable library: {vuln.name} {vuln.version} ({vuln.severity}) - "
+                f"{vuln.cve} @ {truncate(vuln.url, 80)}"
+            )
+
+    def _augment_framework_payloads(self, url: str, text: str) -> None:
+        """Register bypass templates for the framework detected in this bundle.
+
+        Templates keep the ``{m}`` marker so the corpus grows only for sites
+        that actually use the framework, without adding noise elsewhere.
+        """
+        try:
+            from xoxss.analysis.framework_sinks import FrameworkSinkExploiter
+
+            exploiter = FrameworkSinkExploiter()
+            framework = exploiter.detect_framework(text)
+        except Exception as exc:
+            self._detector_failed(
+                "framework_sinks", exc, stage="framework detection", url=url
+            )
+            return
+        if framework is None:
+            return
+        self.detected_frameworks.add(framework.value)
+        added = 0
+        for bypass in exploiter.get_bypasses(framework):
+            if "{m}" not in bypass.payload_template:
+                continue
+            if self.payloads._register("html", bypass.payload_template):
+                added += 1
+        if added:
+            self.payloads._lazy_pool_cache.clear()
+            self.console.debug(
+                f"Framework {framework.value}: registered {added} bypass payload(s) from {url}"
+            )
+
+    def _collect_js_endpoints(self, url: str, text: str) -> List[str]:
         intel = None
         if HAS_RECON and analyze_javascript_intel is not None:
             try:
                 intel = analyze_javascript_intel(
-                    response.text, url, source=url, include_dom=True
+                    text,
+                    url,
+                    source=url,
+                    include_dom=True,
+                    diagnostics=self.diagnostics,
                 )
             except Exception as exc:
-                self.console.debug(f"JS intelligence failed for {url}: {exc}")
-        endpoints: List[str]
-        if intel is None:
-            endpoints = extract_endpoints_from_text(response.text, url)
-        else:
-            self.js_intel.append(intel)
-            self.stats.js_exposures += len(intel.exposures)
-            self.stats.ast_flows += len(intel.dom_flows)
-            for secret in intel.exposures:
-                self._record_secret(url, secret)
-            for flow in intel.dom_flows:
-                self._record_taint_flow(url, flow)
-            if intel.parameters:
-                for name in intel.parameters:
-                    if name not in self.discovered_param_names:
-                        self.discovered_param_names.append(name)
-                self.stats.discovered_params = max(
-                    self.stats.discovered_params, len(self.discovered_param_names)
-                )
-            endpoints = [*intel.endpoints, *intel.chunks]
+                self._detector_failed("js_intel", exc, url=url)
+        endpoints = (
+            extract_endpoints_from_text(text, url)
+            if intel is None
+            else self._record_js_intel(url, intel)
+        )
+        self._augment_spa_routes(url, text, endpoints)
+        return endpoints
 
+    def _record_js_intel(self, url: str, intel: Any) -> List[str]:
+        self.js_intel.append(intel)
+        self.stats.js_exposures += len(intel.exposures)
+        self.stats.ast_flows += len(intel.dom_flows)
+        for secret in intel.exposures:
+            self._record_secret(url, secret)
+        for flow in intel.dom_flows:
+            self._record_taint_flow(url, flow)
+        if intel.parameters:
+            for name in intel.parameters:
+                if name not in self.discovered_param_names:
+                    self.discovered_param_names.append(name)
+            self.stats.discovered_params = max(
+                self.stats.discovered_params, len(self.discovered_param_names)
+            )
+        return [*intel.endpoints, *intel.chunks]
+
+    def _augment_spa_routes(self, url: str, text: str, endpoints: List[str]) -> None:
         try:
             from xoxss.crawler.spa import SPACrawler
 
-            for route in SPACrawler().discover_routes(response.text):
+            for route in SPACrawler().discover_routes(text):
                 route_url = urljoin(url, route.path)
                 if self.scope.in_scope(route_url) and route_url not in endpoints:
                     endpoints.append(route_url)
-        except Exception:
-            pass
-        return endpoints
+        except Exception as exc:
+            self._detector_failed("spa_routes", exc, url=url)
 
     def _record_secret(self, url: str, secret: Any) -> None:
         severity = str(getattr(secret, "severity", "medium") or "medium").lower()
@@ -2298,6 +2490,10 @@ class XSSScanner(CrawlerMixin):
 
         async def worker() -> None:
             while True:
+                if self._stop.is_set() or self.budget.deadline_exceeded():
+                    if self.budget.deadline_exceeded() and not self.outcome:
+                        self.outcome = "deadline_exceeded"
+                    return
                 try:
                     url = next(url_iterator)
                 except StopIteration:
@@ -2375,82 +2571,82 @@ class XSSScanner(CrawlerMixin):
             return
         if not getattr(self.args, "extended_analysis", True):
             return
-        try:
-            page = await self.fetch_page(url, cache=True)
-        except Exception:
-            return
-        if page.error or not page.text:
-            return
-        content_type = str(page.header("content-type", "") or "")
-        if content_type and "html" not in content_type.lower():
+        page = await self._fetch_extended_page(url)
+        if page is None:
             return
         html = page.text
+        js = self._extended_inline_js(url, html)
+        marker = unique_token("ext", 8)
+        budget = [0]
+        cap = 25
+        self._emit_extended_detector_findings(
+            url, detectors, html, js, marker, budget, cap
+        )
+        self._emit_hpp_findings(url, detectors, marker, budget, cap)
+        if budget[0]:
+            self.console.info(
+                f"Extended surface analysis: {budget[0]} lead(s) on {url}",
+                important=False,
+            )
+
+    async def _fetch_extended_page(self, url: str) -> Any:
+        """Fetch and validate the HTML page the extended detectors inspect."""
+        try:
+            page = await self.fetch_page(url, cache=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._detector_failed("extended_analysis", exc, stage="page fetch", url=url)
+            return None
+        if page.error or not page.text:
+            return None
+        content_type = str(page.header("content-type", "") or "")
+        if content_type and "html" not in content_type.lower():
+            return None
+        return page
+
+    def _extended_inline_js(self, url: str, html: str) -> str:
         js_parts: List[str] = []
         try:
             if extract_inline_scripts is not None:
                 js_parts.extend(extract_inline_scripts(html) or [])
-        except Exception:
-            pass
+        except Exception as exc:
+            self._detector_failed(
+                "extended_analysis", exc, stage="inline script extraction", url=url
+            )
         if not js_parts:
             try:
                 for script in extract_scripts(url, html):
                     if script.inline and script.content:
                         js_parts.append(script.content)
-            except Exception:
-                pass
-        js = "\n".join(js_parts)
-        marker = unique_token("ext", 8)
-        emitted = 0
-        cap = 25
-
-        def _emit(
-            kind: str,
-            parameter: str,
-            evidence: str,
-            detail: str,
-            *,
-            sink: str = "",
-            payload: str = "",
-            vuln_url: str = "",
-        ) -> bool:
-            nonlocal emitted
-            if emitted >= cap:
-                return False
-            key_src = f"{url}|{kind}|{parameter}|{evidence}"
-            digest = hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:10]
-            added = self.add_finding(
-                Finding(
-                    kind=kind,
-                    url=vuln_url or url,
-                    parameter=parameter or "n/a",
-                    method="GET",
-                    payload=(payload or "")[:300],
-                    evidence=(evidence or "")[:500],
-                    confidence="low",
-                    confidence_rationale=(
-                        "Static pattern match from extended surface analysis; "
-                        "runtime execution was not verified."
-                    ),
-                    context="extended",
-                    detail=(detail or "")[:500],
-                    subkey=f"ext:{kind}:{digest}",
-                    tags=["extended", kind.lower().replace(" ", "_")],
-                    source="extended",
-                    sink=sink,
+            except Exception as exc:
+                self._detector_failed(
+                    "extended_analysis", exc, stage="script extraction", url=url
                 )
-            )
-            # Only unique findings consume the per-URL budget — payload-variant
-            # duplicates rejected by add_finding must not starve other surfaces.
-            if added:
-                emitted += 1
-            return added
+        return "\n".join(js_parts)
 
-        def _sev(vuln: Any) -> str:
-            return str(getattr(vuln, "severity", "") or "")
+    @staticmethod
+    def _extended_severity(vuln: Any) -> str:
+        return str(getattr(vuln, "severity", "") or "")
 
-        def _ctx(vuln: Any) -> str:
-            return str(getattr(vuln, "context", "") or getattr(vuln, "injection_point", "") or "")
+    @staticmethod
+    def _extended_context(vuln: Any) -> str:
+        return str(
+            getattr(vuln, "context", "")
+            or getattr(vuln, "injection_point", "")
+            or ""
+        )
 
+    def _emit_extended_detector_findings(
+        self,
+        url: str,
+        detectors: Dict[str, Any],
+        html: str,
+        js: str,
+        marker: str,
+        budget: List[int],
+        cap: int,
+    ) -> None:
         runners = (
             ("template_injection", "Template injection", lambda: detectors["template_injection"].scan_for_template_injection(html, js, marker=marker)),
             ("cookie_xss", "Cookie-based XSS", lambda: detectors["cookie_xss"].scan_for_cookie_xss(js, html, marker=marker)),
@@ -2459,87 +2655,164 @@ class XSSScanner(CrawlerMixin):
             ("clipboard_xss", "Clipboard XSS", lambda: detectors["clipboard_xss"].scan_for_clipboard_xss(html, js, marker=marker)),
         )
         for name, label, runner in runners:
-            detector = detectors.get(name)
-            if detector is None:
+            if budget[0] >= cap:
+                break
+            if detectors.get(name) is None:
                 continue
             try:
                 vulns = runner() or []
             except Exception as exc:
-                self.console.debug(f"{label} analysis failed: {exc}")
+                self._detector_failed(name, exc, url=url)
                 continue
-            for vuln in vulns:
-                if emitted >= cap:
-                    break
-                sink = str(getattr(getattr(vuln, "sink", ""), "value", getattr(vuln, "sink", "")) or "")
-                if not sink:
-                    sink = str(getattr(getattr(vuln, "component_type", ""), "value", getattr(vuln, "component_type", "")) or "")
-                parameter = str(
-                    getattr(vuln, "parameter", "")
-                    or getattr(vuln, "injection_point", "")
-                    or getattr(vuln, "element_name", "")
-                    or "n/a"
-                )
-                payload = str(getattr(vuln, "payload", "") or "")
-                extra = getattr(vuln, "category", "") or getattr(vuln, "pattern", "") or ""
-                reflected = bool(getattr(vuln, "reflected", False))
-                detail = (
-                    f"severity={_sev(vuln)}; context={_ctx(vuln)}"
-                    + (f"; category={extra}" if extra else "")
-                    + ("; reflection confirmed in response" if reflected else "")
-                )
-                _emit(
-                    label,
-                    parameter,
-                    f"{label} surface detected ({sink or 'pattern'})",
-                    detail,
-                    sink=sink,
-                    payload=payload,
-                )
-            if emitted >= cap:
-                break
+            self._emit_extended_vulns(url, label, vulns, budget, cap)
 
-        # HPP is URL-shape analysis — it does not need page content.
+    def _emit_extended_vulns(
+        self,
+        url: str,
+        label: str,
+        vulns: Sequence[Any],
+        budget: List[int],
+        cap: int,
+    ) -> None:
+        for vuln in vulns:
+            if budget[0] >= cap:
+                break
+            sink = str(
+                getattr(getattr(vuln, "sink", ""), "value", getattr(vuln, "sink", ""))
+                or ""
+            )
+            if not sink:
+                sink = str(
+                    getattr(
+                        getattr(vuln, "component_type", ""),
+                        "value",
+                        getattr(vuln, "component_type", ""),
+                    )
+                    or ""
+                )
+            parameter = str(
+                getattr(vuln, "parameter", "")
+                or getattr(vuln, "injection_point", "")
+                or getattr(vuln, "element_name", "")
+                or "n/a"
+            )
+            payload = str(getattr(vuln, "payload", "") or "")
+            extra = getattr(vuln, "category", "") or getattr(vuln, "pattern", "") or ""
+            reflected = bool(getattr(vuln, "reflected", False))
+            detail = (
+                f"severity={self._extended_severity(vuln)}; "
+                f"context={self._extended_context(vuln)}"
+                + (f"; category={extra}" if extra else "")
+                + ("; reflection confirmed in response" if reflected else "")
+            )
+            self._emit_extended_finding(
+                url,
+                budget,
+                cap,
+                label,
+                parameter,
+                f"{label} surface detected ({sink or 'pattern'})",
+                detail,
+                sink=sink,
+                payload=payload,
+            )
+
+    def _emit_extended_finding(
+        self,
+        url: str,
+        budget: List[int],
+        cap: int,
+        kind: str,
+        parameter: str,
+        evidence: str,
+        detail: str,
+        *,
+        sink: str = "",
+        payload: str = "",
+        vuln_url: str = "",
+    ) -> bool:
+        """Record one extended-surface lead, respecting the per-URL budget."""
+        if budget[0] >= cap:
+            return False
+        key_src = f"{url}|{kind}|{parameter}|{evidence}"
+        digest = hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:10]
+        added = self.add_finding(
+            Finding(
+                kind=kind,
+                url=vuln_url or url,
+                parameter=parameter or "n/a",
+                method="GET",
+                payload=(payload or "")[:300],
+                evidence=(evidence or "")[:500],
+                confidence="low",
+                confidence_rationale=(
+                    "Static pattern match from extended surface analysis; "
+                    "runtime execution was not verified."
+                ),
+                context="extended",
+                detail=(detail or "")[:500],
+                subkey=f"ext:{kind}:{digest}",
+                tags=["extended", kind.lower().replace(" ", "_")],
+                source="extended",
+                sink=sink,
+            )
+        )
+        # Only unique findings consume the per-URL budget — payload-variant
+        # duplicates rejected by add_finding must not starve other surfaces.
+        if added:
+            budget[0] += 1
+        return added
+
+    def _emit_hpp_findings(
+        self,
+        url: str,
+        detectors: Dict[str, Any],
+        marker: str,
+        budget: List[int],
+        cap: int,
+    ) -> None:
+        """Emit confirmed duplicate-parameter leads (URL shape, not page body)."""
         hpp = detectors.get("hpp")
-        if hpp is not None and emitted < cap:
-            try:
-                hpp_vulns = hpp.scan_for_hpp_vulnerabilities(url, marker=marker) or []
-            except Exception as exc:
-                self.console.debug(f"HPP analysis failed: {exc}")
-                hpp_vulns = []
-            seen_hpp: set = set()
-            for vuln in hpp_vulns:
-                if emitted >= cap:
-                    break
-                # Only report HPP when duplicate parameters were actually
-                # observed in the URL.  "injection"-type vulns are generated
-                # for any well-known parameter name without server evidence —
-                # pure speculation, so they stay out of findings.
-                if str(getattr(vuln, "pollution_type", "") or "") != "duplicate":
-                    continue
-                # HPP emits one vuln per payload/variant pair; collapse to a single
-                # lead per (parameter, pollution type) — the variants are
-                # replay material, not separate findings.
-                hpp_key = (
-                    str(getattr(vuln, "parameter", "") or ""),
-                    str(getattr(vuln, "pollution_type", "") or ""),
-                )
-                if hpp_key in seen_hpp:
-                    continue
-                seen_hpp.add(hpp_key)
-                variant = str(getattr(vuln, "url", "") or "")
-                _emit(
-                    "HTTP parameter pollution",
-                    str(getattr(vuln, "parameter", "") or "n/a"),
-                    f"Duplicate/polluted parameter '{getattr(vuln, 'parameter', '')}' "
-                    f"({getattr(vuln, 'pollution_type', 'duplicate')})",
-                    f"severity={_sev(vuln)}; waf_bypass={bool(getattr(vuln, 'waf_bypass', False))}; "
-                    f"variant={variant[:200]}",
-                    payload=str(getattr(vuln, "payload", "") or ""),
-                )
-        if emitted:
-            self.console.info(
-                f"Extended surface analysis: {emitted} lead(s) on {url}",
-                important=False,
+        if hpp is None or budget[0] >= cap:
+            return
+        try:
+            hpp_vulns = hpp.scan_for_hpp_vulnerabilities(url, marker=marker) or []
+        except Exception as exc:
+            self._detector_failed("hpp", exc, url=url)
+            return
+        seen_hpp: Set[Tuple[str, str]] = set()
+        for vuln in hpp_vulns:
+            if budget[0] >= cap:
+                break
+            # Only report HPP when duplicate parameters were actually observed
+            # in the URL.  "injection"-type vulns are generated for any
+            # well-known parameter name without server evidence — pure
+            # speculation, so they stay out of findings.
+            if str(getattr(vuln, "pollution_type", "") or "") != "duplicate":
+                continue
+            # HPP emits one vuln per payload/variant pair; collapse to a single
+            # lead per (parameter, pollution type) — the variants are replay
+            # material, not separate findings.
+            hpp_key = (
+                str(getattr(vuln, "parameter", "") or ""),
+                str(getattr(vuln, "pollution_type", "") or ""),
+            )
+            if hpp_key in seen_hpp:
+                continue
+            seen_hpp.add(hpp_key)
+            variant = str(getattr(vuln, "url", "") or "")
+            self._emit_extended_finding(
+                url,
+                budget,
+                cap,
+                "HTTP parameter pollution",
+                str(getattr(vuln, "parameter", "") or "n/a"),
+                f"Duplicate/polluted parameter '{getattr(vuln, 'parameter', '')}' "
+                f"({getattr(vuln, 'pollution_type', 'duplicate')})",
+                f"severity={self._extended_severity(vuln)}; "
+                f"waf_bypass={bool(getattr(vuln, 'waf_bypass', False))}; "
+                f"variant={variant[:200]}",
+                payload=str(getattr(vuln, "payload", "") or ""),
             )
 
     async def _report_csp_bypasses(self, url: str) -> None:
@@ -2551,6 +2824,8 @@ class XSSScanner(CrawlerMixin):
             csp_response = await self.http.get(url, cache=True)
             if not csp_response.error:
                 csp_header = csp_response.header("content-security-policy", "")
+        except asyncio.CancelledError:
+            raise
         except Exception:
             return
         if not csp_header:
@@ -2580,6 +2855,8 @@ class XSSScanner(CrawlerMixin):
                 cached_page = await self.fetch_page(url, cache=True)
                 if not cached_page.error and cached_page.text:
                     page_content = cached_page.text
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
             routes = spa_crawler.discover_routes(page_content)
@@ -2596,8 +2873,10 @@ class XSSScanner(CrawlerMixin):
                 )
                 if not self.state.is_scanned(test_url):
                     await self.scan_url(test_url)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self.console.debug(f"SPA crawling failed: {exc}")
+            self._detector_failed("spa_crawl", exc, url=url)
 
     async def scan_url(self, url: str) -> None:
         if self._stop.is_set():
@@ -2613,69 +2892,7 @@ class XSSScanner(CrawlerMixin):
         error_message = ""
         self.state.mark_url_status(url, "running")
         try:
-            # A 401/403 landing page still hides a scannable surface.  Attempt
-            # the access-control bypass before the analyzers read the page so
-            # every later fetch replays the successful request shape.
-            if self.access_bypass is not None:
-                await self.fetch_page(url, cache=True)
-
-            await self._run_advanced_prepass(url)
-
-            # CRLF/header injection is independent of body reflection: it only
-            # needs the URL's own query parameters, so it runs before payload
-            # discovery and cannot be reached by the reflection pipeline.
-            if getattr(self.args, "header_injection", True):
-                await self.test_response_splitting(url)
-
-            points = await self.discover_points(url)
-            self.console.debug(f"{len(points)} injection point(s) on {url}")
-            for point in points:
-                if self._stop.is_set():
-                    return
-                await self.test_point(point)
-            if self.args.scan_headers:
-                await self.test_headers(url)
-            if self.args.dom:
-                await self.test_dom(url)
-            if getattr(self.args, "fragment_xss", False):
-                await self.test_fragment(url)
-            
-            # Advanced: Enhanced sink tracking
-            if HAS_ADVANCED and getattr(self.args, 'enhanced_sinks', False) and self.enhanced_sinks:
-                try:
-                    page_text = ""
-                    try:
-                        cached_page = await self.fetch_page(url, cache=True)
-                        if not cached_page.error and cached_page.text:
-                            page_text = cached_page.text
-                    except Exception:
-                        pass
-                    enhanced_matches = self.enhanced_sinks.analyze(page_text, "")
-                    if enhanced_matches:
-                        self.console.info(f"Enhanced sinks: {len(enhanced_matches)} additional sink(s) detected")
-                except Exception as exc:
-                    self.console.debug(f"Enhanced sink tracking failed: {exc}")
-            
-            # Advanced: Storage XSS
-            if HAS_ADVANCED and getattr(self.args, 'storage_xss', False) and self.storage_xss:
-                try:
-                    page_text = ""
-                    try:
-                        cached_page = await self.fetch_page(url, cache=True)
-                        if not cached_page.error and cached_page.text:
-                            page_text = cached_page.text
-                    except Exception:
-                        pass
-                    storage_vectors = self.storage_xss.analyze(page_text)
-                    if storage_vectors:
-                        self.console.info(f"Storage XSS: {len(storage_vectors)} vector(s) detected for {url}")
-                except Exception as exc:
-                    self.console.debug(f"Storage XSS analysis failed: {exc}")
-
-            # Extended static surface analysis: template injection, HPP,
-            # cookie/storage sinks, WASM, web components, clipboard APIs.
-            # Runs on the cached page — no extra requests.
-            await self._run_extended_surface_analysis(url)
+            await self._scan_url_body(url)
             completed = True
         except asyncio.CancelledError:
             interrupted = True
@@ -2685,19 +2902,119 @@ class XSSScanner(CrawlerMixin):
             error_message = str(exc)
             self.console.warn(f"Error scanning {truncate(url, 120)}: {exc}")
         finally:
-            if interrupted:
-                self.state.save(force=True)
-            elif self._stop.is_set() and not completed:
-                self.state.mark_url_status(url, "interrupted", "scan stopped before completion")
-                self.state.save(force=True)
-            elif not self._stop.is_set():
-                if completed:
-                    self.state.mark_scanned(url)
-                else:
-                    self.stats.urls_failed += 1
-                    self.state.mark_url_status(url, "failed", error_message or "scan did not complete")
-                self.state.save(force=True)
-                self.stats.urls_done += 1
+            self._finalize_url_status(url, completed, interrupted, error_message)
+
+    async def _scan_url_body(self, url: str) -> None:
+        """Run every per-URL stage in the order the pipeline expects."""
+        # A 401/403 landing page still hides a scannable surface.  Attempt the
+        # access-control bypass before the analyzers read the page so every
+        # later fetch replays the successful request shape.
+        if self.access_bypass is not None:
+            await self.fetch_page(url, cache=True)
+
+        await self._run_advanced_prepass(url)
+
+        # CRLF/header injection is independent of body reflection: it only
+        # needs the URL's own query parameters, so it runs before payload
+        # discovery and cannot be reached by the reflection pipeline.
+        if getattr(self.args, "header_injection", True):
+            await self.test_response_splitting(url)
+
+        points = await self.discover_points(url)
+        points = self._order_points(points)
+        self.console.debug(f"{len(points)} injection point(s) on {url}")
+        for point in points:
+            if self._stop.is_set() or self.budget.deadline_exceeded():
+                return
+            await self.test_point(point)
+        if self.args.scan_headers:
+            await self.test_headers(url)
+        if self.args.dom:
+            await self.test_dom(url)
+        if getattr(self.args, "fragment_xss", False):
+            await self.test_fragment(url)
+        await self._run_optional_page_analyzers(url)
+
+        # Extended static surface analysis: template injection, HPP,
+        # cookie/storage sinks, WASM, web components, clipboard APIs.  Runs on
+        # the cached page — no extra requests.
+        await self._run_extended_surface_analysis(url)
+
+    async def _cached_page_text(self, url: str) -> str:
+        """Return the cached page body, or ``""`` if it could not be read."""
+        try:
+            cached_page = await self.fetch_page(url, cache=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._detector_failed("page_fetch", exc, url=url)
+            return ""
+        if cached_page.error or not cached_page.text:
+            return ""
+        return cached_page.text
+
+    async def _run_optional_page_analyzers(self, url: str) -> None:
+        # Advanced: Enhanced sink tracking
+        if (
+            HAS_ADVANCED
+            and getattr(self.args, "enhanced_sinks", False)
+            and self.enhanced_sinks
+        ):
+            try:
+                page_text = await self._cached_page_text(url)
+                enhanced_matches = self.enhanced_sinks.analyze(page_text, "")
+                if enhanced_matches:
+                    self.console.info(
+                        f"Enhanced sinks: {len(enhanced_matches)} additional sink(s) detected"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("enhanced_sinks", exc, url=url)
+
+        # Advanced: Storage XSS
+        if (
+            HAS_ADVANCED
+            and getattr(self.args, "storage_xss", False)
+            and self.storage_xss
+        ):
+            try:
+                page_text = await self._cached_page_text(url)
+                storage_vectors = self.storage_xss.analyze(page_text)
+                if storage_vectors:
+                    self.console.info(
+                        f"Storage XSS: {len(storage_vectors)} vector(s) detected for {url}"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("storage_xss", exc, url=url)
+
+    def _finalize_url_status(
+        self,
+        url: str,
+        completed: bool,
+        interrupted: bool,
+        error_message: str,
+    ) -> None:
+        """Persist the terminal status for a URL, honoring stop/cancel."""
+        if interrupted:
+            self.state.save(force=True)
+        elif self._stop.is_set() and not completed:
+            self.state.mark_url_status(
+                url, "interrupted", "scan stopped before completion"
+            )
+            self.state.save(force=True)
+        elif not self._stop.is_set():
+            if completed:
+                self.state.mark_scanned(url)
+            else:
+                self.stats.urls_failed += 1
+                self.state.mark_url_status(
+                    url, "failed", error_message or "scan did not complete"
+                )
+            self.state.save(force=True)
+            self.stats.urls_done += 1
 
     def _candidate_param_wordlist(self) -> List[str]:
         """Load the operator's parameter-name wordlist (one name per line)."""
@@ -3029,12 +3346,14 @@ class XSSScanner(CrawlerMixin):
         values[point.param] = payload
         return values
 
-    async def send_point(self, point: InjectionPoint, payload: str) -> Optional[HttpResponse]:
+    async def send_point(self, point: InjectionPoint, payload: str, *, test_id: str = "", point_key: str = "") -> Optional[HttpResponse]:
         method = point.method.upper()
         bypass = self._bypass_result_for(point.url)
         replay_headers: Dict[str, str] = (
             bypass.replay_headers() if bypass is not None else {}
         )
+        point_key = point_key or (point.key() if callable(getattr(point, "key", None)) else "")
+        test_id = test_id or self._test_id(getattr(point, "url", ""), getattr(point, "param", ""), "probe", point_key)
         if point.source == "json":
             body = copy.deepcopy(point.json_body or {})
             json_path = point.extra.get("json_path")
@@ -3057,6 +3376,8 @@ class XSSScanner(CrawlerMixin):
                 url,
                 json_body=body,
                 headers=headers,
+                test_id=test_id,
+                point_key=point_key,
             )
         if method == "GET":
             url = self.build_get_url(point, payload)
@@ -3071,14 +3392,18 @@ class XSSScanner(CrawlerMixin):
                     bypass.method.upper(),
                     url,
                     headers=replay_headers or None,
+                    test_id=test_id,
+                    point_key=point_key,
                 )
-            return await self.http.get(url, headers=replay_headers or None)
+            return await self.http.get(url, headers=replay_headers or None, test_id=test_id, point_key=point_key)
         url = bypass.applied_url(point.url) if bypass is not None else point.url
         return await self.http.request(
             method,
             url,
             data=self.build_post_data(point, payload),
             headers=replay_headers or None,
+            test_id=test_id,
+            point_key=point_key,
         )
 
     async def inject_blind(self, point: InjectionPoint) -> None:
@@ -3110,8 +3435,10 @@ class XSSScanner(CrawlerMixin):
                     point.method,
                     callback=override or None,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"OOB allocation failed: {exc}")
+                self._detector_failed("oob", exc, stage="allocation")
             if registration is not None:
                 callback = self.blind_url or registration.callback
                 self.stats.oob_registered = len(self.oob.registrations)
@@ -3149,11 +3476,115 @@ class XSSScanner(CrawlerMixin):
         # report entry (Blind XSS - callback confirmed) when the out-of-band
         # endpoint actually answers with this marker - a payload being merely
         # "sent" proves nothing about execution or storage.
-        self.console.info(
+        self.console.debug(
             f"Blind XSS probe deployed: marker {marker} -> {callback} "
-            "(finding is raised only if a callback is observed)",
-            important=False,
+            "(finding is raised only if a callback is observed)"
         )
+
+    # -- planner-controlled scheduling ------------------------------------------------
+    def _candidate_id_for_point(self, point: Any) -> str:
+        try:
+            key = point.key() if callable(getattr(point, "key", None)) else ""
+        except Exception:
+            key = ""
+        if not key:
+            key = "|".join(
+                [
+                    str(getattr(point, "method", "GET")),
+                    str(getattr(point, "url", "")),
+                    str(getattr(point, "param", "")),
+                    str(getattr(point, "source", "")),
+                ]
+            )
+        return self._fingerprint_identity(str(key))
+
+    def _submit_point_candidate(
+        self,
+        point: Any,
+        *,
+        context: str = "",
+        score: int = 0,
+        priority: str = "low",
+    ) -> str:
+        cid = self._candidate_id_for_point(point)
+        self.scheduler.submit(
+            candidate_id=cid,
+            endpoint=str(getattr(point, "url", "")),
+            method=str(getattr(point, "method", "GET")),
+            parameter=str(getattr(point, "param", "")),
+            source=str(getattr(point, "source", "")),
+            context=context,
+            score=score,
+            priority=priority,
+        )
+        return cid
+
+    def _admit_point(self, point: Any) -> tuple[bool, str]:
+        """Ask the scheduler whether this candidate may start investigation."""
+        cid = self._candidate_id_for_point(point)
+        if not self.scheduler.has(cid):
+            self._submit_point_candidate(point)
+        return self.scheduler.admit(cid)
+
+    def _defer_point(
+        self,
+        point: Any,
+        reason: str,
+        *,
+        context: str = "",
+        stage: str = "",
+    ) -> None:
+        """Persist a deferred candidate so it is recoverable on resume."""
+        cid = self._candidate_id_for_point(point)
+        if not self.scheduler.has(cid):
+            self._submit_point_candidate(point, context=context)
+        self.scheduler.defer(cid, reason, stage=stage)
+        self.state.extra["scheduler"] = self.scheduler.export_state()
+        self.console.event(
+            "candidate.deferred",
+            candidate_id=cid,
+            endpoint=str(getattr(point, "url", "")),
+            parameter=str(getattr(point, "param", "")),
+            reason=reason,
+            stage=stage or "investigation",
+        )
+
+    def _mark_point_investigated(self, point: Any, reason: str = "") -> None:
+        cid = self._candidate_id_for_point(point)
+        self.scheduler.mark_investigated(cid, reason)
+
+    def _known_score_for(self, endpoint: str, parameter: str) -> Tuple[int, str]:
+        """Most recent prioritizer score for a point, if one is already known.
+
+        Scores are produced while probing, so a first pass orders by source
+        rank alone; a resumed scan (or a re-visit) orders by the recorded
+        score and discovery priority instead.
+        """
+        for entry in reversed(list(self.candidate_scores)[-500:]):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("endpoint") == endpoint and entry.get("parameter") == parameter:
+                try:
+                    return int(entry.get("score") or 0), str(entry.get("discovery_priority") or "")
+                except Exception:
+                    return 0, ""
+        return 0, ""
+
+    def _order_points(self, points: Sequence[InjectionPoint]) -> List[InjectionPoint]:
+        """Order injection points using the scheduler's explainable priority."""
+        if not points:
+            return []
+        scheduled: List[Tuple[Any, InjectionPoint]] = []
+        for point in points:
+            endpoint = str(getattr(point, "url", ""))
+            parameter = str(getattr(point, "param", ""))
+            score, priority = self._known_score_for(endpoint, parameter)
+            cid = self._submit_point_candidate(point, score=score, priority=priority)
+            candidate = self.scheduler.get(cid)
+            rank = candidate.sort_key() if candidate is not None else (0, 0, 0, 0, "")
+            scheduled.append((rank, point))
+        scheduled.sort(key=lambda item: item[0], reverse=True)
+        return [point for _rank, point in scheduled]
 
     async def _probe_reflection(
         self,
@@ -3167,6 +3598,7 @@ class XSSScanner(CrawlerMixin):
         response was received.  With ``--per-char-probe`` the context detected
         by the character probe refines the reflection context.
         """
+        self._last_decision = None
         if HAS_ADVANCED and getattr(self.args, "per_char_probe", False):
             from xoxss.analysis.per_char import PerCharProbe, ProbeContext
 
@@ -3207,6 +3639,45 @@ class XSSScanner(CrawlerMixin):
             info = analyze_reflection(
                 response.text, token, probe, response.header("content-type", "")
             )
+        try:
+            baseline_snap, baseline_id, baseline_source, baseline_valid = await self._get_baseline_snapshot(point)
+            self._record_diff_observation(
+                point=point,
+                marker=token,
+                baseline_response=baseline_snap or response,
+                probe_response=response,
+                reflected=bool(getattr(info, "reflected", False)),
+                encoded=bool(getattr(info, "encoded_specials", None)),
+                transformed=False,
+                context_hint=str(getattr(info, "context", "") or ""),
+                probe_type="canary",
+                baseline_id=baseline_id,
+                baseline_source=baseline_source,
+                baseline_valid=baseline_valid,
+            )
+            # Planner-controlled execution: the planner decides whether to
+            # continue into the targeted/browser investigation or defer/skip.
+            decision = getattr(self, "_last_decision", None)
+            if self.planner_enabled and decision is not None:
+                action = str(getattr(decision, "action", "") or "")
+                if action == "skip_budget":
+                    self._defer_point(
+                        point, "budget_exhausted", context=getattr(info, "context", ""), stage="canary"
+                    )
+                    self.console.debug(
+                        f"Planner skipped candidate (budget): {truncate(location, 120)}"
+                    )
+                    return None
+                if action == "defer" and not getattr(info, "reflected", False):
+                    self._defer_point(
+                        point, "low_signal", context=getattr(info, "context", ""), stage="canary"
+                    )
+                    self.console.debug(
+                        f"Planner deferred low-signal candidate: {truncate(location, 120)}"
+                    )
+                    return None
+        except Exception:
+            pass
         return info, probe, response
 
     async def _try_polyglots(
@@ -3259,6 +3730,7 @@ class XSSScanner(CrawlerMixin):
                     polyglot_info,
                     result.header("content-type", ""),
                     response=result,
+                    point_context=info.context,
                 )
                 if finding:
                     if dedup_key not in self._confirmed_contexts:
@@ -3373,8 +3845,10 @@ class XSSScanner(CrawlerMixin):
         """
         try:
             from xoxss.auto.mutations import MutationEngine
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # pragma: no cover - optional dependency
-            self.console.debug(f"auto evasion unavailable: {exc}")
+            self._detector_failed("auto_evasion", exc, stage="init")
             return None, None
 
         limit = max(
@@ -3428,6 +3902,7 @@ class XSSScanner(CrawlerMixin):
                 finding = await self.confirm_in_browser(
                     point, payload, new_token, mutation_info, content_type,
                     response=result,
+                    point_context=info.context,
                 )
                 if finding:
                     self.console.info(
@@ -3439,13 +3914,20 @@ class XSSScanner(CrawlerMixin):
                 break
         return None, best_mutation
 
-    async def test_point(self, point: InjectionPoint) -> None:  # noqa: C901
+    async def test_point(self, point: InjectionPoint) -> None:
         self.stats.points += 1
-        location = f"{point.method} {point.param} @ {truncate(point.url, 110)}"
 
         # Out-of-band injection does not need a reflection: the payload may be
         # stored and executed later by an admin/back-office view.
         await self.inject_blind(point)
+
+        try:
+            await self._test_point_core(point)
+        finally:
+            self._mark_point_investigated(point)
+
+    async def _test_point_core(self, point: InjectionPoint) -> None:  # noqa: C901
+        location = f"{point.method} {point.param} @ {truncate(point.url, 110)}"
 
         token = unique_token()
         probed = await self._probe_reflection(point, token, location)
@@ -3471,12 +3953,44 @@ class XSSScanner(CrawlerMixin):
             )
             return
 
-        # Dangling markup is tested before the payload corpus: it is the only
-        # class that can succeed when ``<`` survives but ``>`` (or the event
-        # handler/``javascript:`` needed for execution) is filtered.
-        if await self._probe_dangling(point, info, response, location):
-            self._confirmed_contexts.add(dedup_key)
-            return
+        # Context-aware, minimal test plan.  The plan is recorded so the
+        # operator can see why each stage ran (or did not).
+        response_content_type = response.header("content-type", "") if response else ""
+        plan = build_test_plan(
+            info.context,
+            reflected=bool(info.reflected),
+            executable=bool(getattr(info, "executable", False)),
+            content_type=response_content_type,
+            is_post=point.method.upper() == "POST",
+            stored=bool(getattr(self.args, "stored", False)),
+        )
+        self.test_plans.append(
+            {"candidate_id": self._candidate_id_for_point(point), **plan.to_dict()}
+        )
+        self.state.extra["test_plans"] = self.test_plans[-500:]
+        self.console.event(
+            "candidate.test_plan",
+            candidate_id=self._candidate_id_for_point(point),
+            endpoint=point.url,
+            parameter=point.param,
+            context=plan.context,
+            stages=plan.stages,
+            reason=plan.reason,
+        )
+
+        # The planner/scheduler is authoritative over whether this candidate
+        # receives an investigation at all (per-endpoint/parameter caps and
+        # budget).  Rejection is a deferral, never a silent drop.
+        if self.planner_enabled:
+            admitted, why = self._admit_point(point)
+            if not admitted:
+                self._defer_point(
+                    point, why or "scheduler_rejected", context=info.context, stage="payload"
+                )
+                self.console.debug(
+                    f"Planner deferred candidate ({why}): {location}"
+                )
+                return
 
         # Strongest executable reflection that no browser confirmed.  Tracked
         # so HTTP-only evidence can still be reported instead of being thrown
@@ -3486,9 +4000,9 @@ class XSSScanner(CrawlerMixin):
         ] = None
 
         # Optional special-character matrix: one extra probe maps which
-        # delimiters survive at this point.  The result is attached to every
-        # finding and fed to the AI fallback prompt.
-        if getattr(self.args, "char_matrix", False):
+        # delimiters survive at this point.  The plan decides whether the
+        # context makes that mapping useful.
+        if getattr(self.args, "char_matrix", False) and plan.allows("char_matrix"):
             matrix_token = unique_token("m", 8)
             matrix_probe = build_matrix_probe(matrix_token)
             matrix_response = await self.send_point(point, matrix_probe)
@@ -3513,14 +4027,15 @@ class XSSScanner(CrawlerMixin):
 
         self.console.debug(f"Reflected ({info.detail}): {location}")
 
-        # Use polyglot payloads if enabled (skipped in AI-only mode).
-        if await self._try_polyglots(point, token, info, dedup_key):
+        # Use polyglot payloads if enabled (skipped in AI-only mode and for
+        # contexts where a polyglot cannot change the outcome).
+        if plan.allows("polyglot") and await self._try_polyglots(point, token, info, dedup_key):
             return
 
         # Standard payload testing
         templates = (
             []
-            if self._ai_only
+            if self._ai_only or not plan.allows("targeted_payloads")
             else self.payloads.payloads_for(info.context, self.args.max_payloads)
         )
         if getattr(self.args, "adaptive_payloads", False):
@@ -3553,8 +4068,10 @@ class XSSScanner(CrawlerMixin):
                         mxss_analysis, "{t}"
                     )
                     templates = list(dict.fromkeys([*templates, *mxss_templates]))
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    self.console.debug(f"mXSS payload generation failed: {exc}")
+                    self._detector_failed("mxss", exc, stage="payload generation")
 
         # DOM-clobbering chain: when the page already exposes clobberable
         # window properties, reflected HTML can inject an element that
@@ -3563,10 +4080,11 @@ class XSSScanner(CrawlerMixin):
             clobber_templates = self._clobber_templates_for_point(point)
             if clobber_templates:
                 templates = list(dict.fromkeys([*templates, *clobber_templates]))
-        for template in templates:
+        for template_index, template in enumerate(templates):
             if self._stop.is_set():
                 return
-            payload_token = unique_token()
+            point_key = point.key() if callable(getattr(point, "key", None)) else getattr(point, "url", "")
+            payload_token = self._marker("p", point_key, getattr(point, "param", ""), template_index)
             payload = self.transform_payload(
                 self.payloads.render(template, payload_token, info.context)
             )
@@ -3600,11 +4118,17 @@ class XSSScanner(CrawlerMixin):
             if (
                 point.method.upper() == "POST"
                 and self.args.stored
+                and plan.allows("stored")
                 and point.key() not in self._stored_checked
                 and self._stored_attempts.get(point.key(), 0) < 3
             ):
                 if await self._test_stored_candidate(
-                    point, payload, payload_token, result, payload_info
+                    point,
+                    payload,
+                    payload_token,
+                    result,
+                    payload_info,
+                    point_context=info.context,
                 ):
                     return
 
@@ -3620,11 +4144,17 @@ class XSSScanner(CrawlerMixin):
                 )
                 continue
 
-            if self.pool is not None and self.pool.engines and self.args.confirm != "http":
+            if (
+                self.pool is not None
+                and self.pool.engines
+                and self.args.confirm != "http"
+                and plan.browser_justified
+            ):
                 finding = await self.confirm_in_browser(
                     point, payload, payload_token, payload_info,
                     content_type,
                     response=result,
+                    point_context=info.context,
                 )
                 if finding:
                     if dedup_key not in self._confirmed_contexts:
@@ -3659,26 +4189,44 @@ class XSSScanner(CrawlerMixin):
         # reflections and browser-attempted-but-unconfirmed candidates stay
         # opt-in via --report-reflections.  This runs *before* the AI fallback's
         # early returns so an unavailable AI service can never hide it.
-        def report_lead() -> None:
-            candidate = best_unconfirmed
-            if candidate is None and getattr(self.args, "report_reflections", False) and info.reflected:
-                # The probe proves delimiter survival but is not itself an
-                # exploit; surface it only as an explicitly requested lead.
-                candidate = (
-                    probe,
-                    token,
-                    info,
-                    response.header("content-type", "") if response else "",
-                    response,
-                )
-            self._report_reflection_lead(point, candidate)
+        lead_candidate = best_unconfirmed
+        if (
+            lead_candidate is None
+            and getattr(self.args, "report_reflections", False)
+            and info.reflected
+        ):
+            # The probe proves delimiter survival but is not itself an exploit;
+            # surface it only as an explicitly requested lead.
+            lead_candidate = (
+                probe,
+                token,
+                info,
+                response.header("content-type", "") if response else "",
+                response,
+            )
+        # Deterministic evidence is emitted before any optional fallback, so an
+        # unavailable AI service can never hide it.
+        strong = self._report_reflection_lead(
+            point, lead_candidate, point_context=info.context
+        )
+
+        # -- dangling markup fallback -------------------------------------------
+        # Dangling markup is a *fallback*, never a pre-emptive pass.  It is the
+        # only class that can succeed when ``<`` survives but ``>`` (or the
+        # event handler/``javascript:`` needed for execution) is filtered -- yet
+        # on the far more common page where a complete tag is possible it used
+        # to run first and return, suppressing the payload corpus and reporting
+        # attribute capture instead of the actual, executable XSS.
+        if not strong and not self._stop.is_set() and plan.allows("dangling"):
+            if await self._probe_dangling(point, info, response, location):
+                self._confirmed_contexts.add(dedup_key)
+                return
 
         # -- AI fallback ---------------------------------------------------------
         # Reached only when the deterministic corpus produced no finding.  AI
         # output is a candidate: it must still reflect with surviving delimiters
         # and, when a browser is available, execute in the instrumented sink.
-        if self.ai is None or not self.ai.available():
-            report_lead()
+        if strong or self.ai is None or not self.ai.available():
             return
         ai_payloads = await self.ai.generate_payloads(
             endpoint=point.url,
@@ -3691,7 +4239,6 @@ class XSSScanner(CrawlerMixin):
             limit=max(1, min(8, int(getattr(self.args, "max_payloads", 20) or 20))),
         )
         if not ai_payloads:
-            report_lead()
             return
         self.console.info(
             f"AI fallback produced {len(ai_payloads)} candidate(s) for {location}",
@@ -3720,9 +4267,11 @@ class XSSScanner(CrawlerMixin):
                 self.pool is not None
                 and self.pool.engines
                 and self.args.confirm != "http"
+                and plan.browser_justified
             ):
                 finding = await self.confirm_in_browser(
-                    point, marked, ai_token, ai_info, content_type, response=result
+                    point, marked, ai_token, ai_info, content_type, response=result,
+                    point_context=info.context,
                 )
                 if finding:
                     if dedup_key not in self._confirmed_contexts:
@@ -3739,8 +4288,7 @@ class XSSScanner(CrawlerMixin):
                 )
                 continue
 
-        # No deterministic or AI candidate executed: emit the best HTTP-only lead.
-        report_lead()
+        # Nothing executed: the HTTP-only lead was already emitted above.
 
     def _report_reflection_lead(
         self,
@@ -3748,6 +4296,7 @@ class XSSScanner(CrawlerMixin):
         candidate: Optional[
             Tuple[str, str, ReflectionInfo, str, Optional[HttpResponse]]
         ],
+        point_context: str = "",
     ) -> bool:
         """Report an unconfirmed reflection only when its evidence justifies it.
 
@@ -3756,6 +4305,11 @@ class XSSScanner(CrawlerMixin):
         evidence obtainable without execution.  Everything weaker - inert
         reflections, and candidates a browser actively failed to execute - is a
         lead and requires the explicit ``--report-reflections`` opt-in.
+
+        Returns ``True`` only when a ``high`` finding was recorded: that is the
+        caller's signal that no weaker class (dangling markup) can say more.
+        ``point_context`` is the *injection point's* reflection context; the
+        payload's own context describes the payload, not where it landed.
         """
         if candidate is None:
             return False
@@ -3779,7 +4333,7 @@ class XSSScanner(CrawlerMixin):
             else "Reflected XSS (unconfirmed reflection)"
         )
         poc_url, poc_command = self.poc_for_point(point, payload)
-        return self.add_finding(
+        self.add_finding(
             Finding(
                 kind=kind,
                 url=point.url,
@@ -3792,7 +4346,7 @@ class XSSScanner(CrawlerMixin):
                 ),
                 confidence=confidence,
                 confidence_rationale=rationale,
-                context=info.context,
+                context=point_context or info.context,
                 detail=detail,
                 poc_url=poc_url,
                 poc_command=poc_command,
@@ -3801,6 +4355,9 @@ class XSSScanner(CrawlerMixin):
                 **self.evidence_from_response(response, token, point.param),
             )
         )
+        # Duplicate suppression does not weaken the evidence: a point already
+        # reported at this confidence is still strong for the caller.
+        return confidence == "high"
 
     @staticmethod
     def _mutation_key(url: str) -> str:
@@ -3822,6 +4379,8 @@ class XSSScanner(CrawlerMixin):
                 break
             try:
                 response = await self.send_point(point, probe.sent)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.console.debug(
                     f"Mutation probe {probe.name} failed for {truncate(point.url, 100)}: "
@@ -3950,7 +4509,7 @@ class XSSScanner(CrawlerMixin):
                         elif d not in foreign_dialogs:
                             foreign_dialogs.append(d)
 
-                    hit = BrowserEngine._match(browser_data, token)
+                    hit = match_token(browser_data, token)
                     if (hit and hit.get("executed") == "yes") or matching_dialog:
                         break
                     if time.monotonic() >= deadline:
@@ -4033,7 +4592,77 @@ class XSSScanner(CrawlerMixin):
         info: ReflectionInfo,
         content_type: str = "",
         response: Optional[HttpResponse] = None,
+        point_context: str = "",
     ) -> Optional[Finding]:
+        # Reserve shared browser wall-clock capacity before launching.  The
+        # reservation is settled with the measured elapsed time in ``finally``,
+        # so concurrent jobs cannot jointly overshoot the configured cap.
+        lease = None
+        if self.budget is not None:
+            requested = float(getattr(self.args, "timeout", 20.0) or 20.0)
+            try:
+                lease = await self.budget.acquire_browser_lease(requested)
+            except Exception:
+                lease = None
+            if lease is None:
+                self.console.warn(
+                    "Browser verification budget exhausted; skipping browser confirmation",
+                    important=False,
+                )
+                return None
+
+        start = time.monotonic()
+        try:
+            timeout: Optional[float] = None
+            if lease is not None and getattr(self.budget.limits, "max_browser_seconds", 0.0):
+                timeout = max(0.001, lease.seconds)
+            remaining_wall = self.budget.remaining_wall_seconds() if self.budget is not None else None
+            if remaining_wall is not None:
+                timeout = remaining_wall if timeout is None else min(timeout, remaining_wall)
+            coro = self._confirm_in_browser_impl(
+                point, payload, token, info, content_type, response, point_context
+            )
+            if timeout is not None:
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return await coro
+        except asyncio.TimeoutError:
+            self.console.warn(
+                "Browser verification timed out; releasing its lease", important=False
+            )
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Launch failure, crash or interrupted cleanup must not escape the
+            # accounting path; the lease is still released in ``finally``.
+            self.console.debug(f"Browser verification failed: {exc}")
+            return None
+        finally:
+            if self.budget is not None and lease is not None:
+                elapsed = max(0.0, time.monotonic() - start)
+                try:
+                    await self.budget.settle_browser_lease(lease, elapsed)
+                except Exception:
+                    pass
+
+    async def _confirm_in_browser_impl(
+        self,
+        point: InjectionPoint,
+        payload: str,
+        token: str,
+        info: ReflectionInfo,
+        content_type: str = "",
+        response: Optional[HttpResponse] = None,
+        point_context: str = "",
+    ) -> Optional[Finding]:
+        """Confirm execution in a browser.
+
+        ``point_context`` is the injection point's reflection context.  The
+        finding reports it instead of the payload's own context: a ``<script>``
+        payload reflected into an HTML body makes the *payload* look like a
+        ``script`` context even though the injection point is ``html``, and
+        triage depends on the latter.
+        """
         if not browser_prequalified(info, content_type):
             return None
         res_text = response.text if response else ""
@@ -4068,6 +4697,8 @@ class XSSScanner(CrawlerMixin):
                         if fresh_info.reflected and fresh_info.executable:
                             stored_page = candidate
                             self._stored_checked.add(point.key())
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     self.console.debug(
                         f"Post-confirmation stored check failed: {exc}"
@@ -4107,7 +4738,7 @@ class XSSScanner(CrawlerMixin):
             evidence=evidence,
             confidence="confirmed",
             confidence_rationale=rationale,
-            context=info.context,
+            context=point_context or info.context,
             detail=detail,
             screenshot=val.screenshot,
             poc_url=poc_url,
@@ -4119,12 +4750,196 @@ class XSSScanner(CrawlerMixin):
             **self.evidence_from_response(response, token, point.param),
         )
 
+    def _persist_marker_state(self) -> None:
+        try:
+            self.state.extra["marker_registry"] = self.markers.export_state()
+            self.state.extra.setdefault("run_seed", self.run_seed)
+        except Exception:
+            pass
+
+    async def _get_baseline_snapshot(self, point) -> tuple[Optional[ResponseSnapshot], str, str, bool]:
+        """Capture or reuse a safe baseline for a point.
+
+        Only idempotent GET baselines are auto-captured. Other methods return an
+        invalid baseline so comparisons are marked inconclusive rather than unsafe.
+        Reuse is gated on an equivalence key that includes the auth/session/header
+        fingerprints and the baseline's age.
+        """
+        method = str(getattr(point, "method", "GET") or "GET").upper()
+        endpoint = str(getattr(point, "url", ""))
+        param = str(getattr(point, "param", ""))
+        content_type = str(getattr(point, "content_type", "") or "")
+        key = self.baselines.make_key(
+            method=method,
+            url=endpoint,
+            parameter=param,
+            auth_profile=self._auth_profile,
+            session_fingerprint=self._session_fingerprint,
+            body_shape=content_type,
+            content_type=content_type,
+            header_fingerprint=self._header_fingerprint,
+        )
+        max_age = float(getattr(self.args, "baseline_max_age", 0.0) or 0.0)
+        existing = self.baselines.get(key, max_age_seconds=max_age)
+        if existing is not None:
+            snap = ResponseSnapshot(
+                url=endpoint, method=method, status=existing.status, content_type=existing.content_type,
+                normalized_hash=existing.normalized_hash, raw_hash=existing.raw_hash, source=existing.source,
+            )
+            return snap, existing.baseline_id, existing.source, True
+        if method != "GET":
+            # Never auto-replay a state-changing request to obtain a baseline.
+            return None, "", "none", False
+        try:
+            resp = await self.http.get(
+                endpoint,
+                allow_redirects=True,
+                test_id=self._test_id(endpoint, param, "baseline"),
+                point_key=self._fingerprint_identity(
+                    f"{method}|{endpoint}|{param}|baseline"
+                ),
+            )
+        except Exception:
+            return None, "", "error", False
+        if resp is None or getattr(resp, "error", None):
+            return None, "", "error", False
+        snap = ResponseSnapshot.from_response(resp, url=endpoint, method=method, source="baseline_get")
+        rec = BaselineRecord(
+            baseline_id=self._test_id(endpoint, param, "baseline"),
+            key=key,
+            endpoint=endpoint,
+            method=method,
+            parameter=param,
+            source="baseline_get",
+            auth_profile=self._auth_profile,
+            session_fingerprint=self._session_fingerprint,
+            content_type=snap.content_type,
+            status=snap.status,
+            normalized_hash=snap.normalized_hash,
+            raw_hash=snap.raw_hash,
+            request_identity={
+                "method": method,
+                "url": endpoint,
+                "parameter": param,
+                "header_fingerprint": self._header_fingerprint,
+            },
+            header_fingerprint=self._header_fingerprint,
+            valid=True,
+        )
+        self.baselines.store(rec)
+        return snap, rec.baseline_id, rec.source, True
+
+    def _record_diff_observation(self, *, point, marker: str, baseline_response=None, probe_response=None, control_response=None, reflected: bool = False, encoded: bool = False, transformed: bool = False, context_hint: str = "", probe_type: str = "canary", baseline_id: str = "", baseline_source: str = "", baseline_valid: bool = False) -> None:
+        try:
+            test_id = self._test_id(getattr(point, "url", self.target), getattr(point, "param", ""), probe_type, marker)
+            preserve = [marker] if marker else []
+            if isinstance(baseline_response, ResponseSnapshot):
+                base = baseline_response
+            else:
+                base = ResponseSnapshot.from_response(baseline_response or probe_response, url=getattr(point, "url", ""), method=getattr(point, "method", "GET"), preserve=preserve, source=baseline_source or "baseline")
+            probe = ResponseSnapshot.from_response(probe_response, url=getattr(point, "url", ""), method=getattr(point, "method", "GET"), preserve=preserve, source="probe")
+            control = ResponseSnapshot.from_response(control_response, url=getattr(point, "url", ""), method=getattr(point, "method", "GET"), preserve=preserve, source="control") if control_response is not None else None
+            obs = self.differential.classify(
+                baseline=base, probe=probe, control=control, marker=marker,
+                reflected=reflected, encoded=encoded, transformed=transformed,
+                test_id=test_id, endpoint=getattr(point, "url", ""), parameter=getattr(point, "param", ""),
+                source=getattr(point, "source", ""), probe_type=probe_type, context_hint=context_hint,
+                baseline_id=baseline_id, baseline_source=baseline_source, baseline_valid=baseline_valid,
+            )
+            # Candidate prioritization (explainable, not confirmation)
+            try:
+                remaining = None
+                if getattr(self, "budget", None) is not None:
+                    remaining = int(getattr(self.budget.limits, "max_requests", 0) or 0) - int(self.budget.state.requests)
+                    if int(getattr(self.budget.limits, "max_requests", 0) or 0) == 0:
+                        remaining = None
+                score = self.prioritizer.score(
+                    endpoint=getattr(point, "url", ""),
+                    parameter=getattr(point, "param", ""),
+                    source=getattr(point, "source", ""),
+                    context=context_hint,
+                    reflected=reflected,
+                    encoded=encoded,
+                    transformed=transformed,
+                    baseline_valid=baseline_valid,
+                    budget_remaining=remaining,
+                )
+                self.candidate_scores.append(score.to_dict())
+                self.state.extra["candidate_scores"] = self.candidate_scores[-500:]
+                # Feed the scheduler so the ordering it reports (and restores
+                # on resume) reflects the evidence actually gathered.
+                try:
+                    candidate = self.scheduler.get(self._candidate_id_for_point(point))
+                    if candidate is not None:
+                        candidate.score = int(score.score)
+                        candidate.priority = str(score.discovery_priority or candidate.priority)
+                        candidate.context = str(context_hint or candidate.context)
+                except Exception:
+                    pass
+                obs.reasons = [*list(obs.reasons), f"priority:{score.score}"]
+                decision = self.investigation_planner.plan(
+                    score,
+                    budget_remaining=remaining,
+                    browser_budget_remaining=None,
+                    has_browser=bool(self.pool and getattr(self.pool, "engines", None)) and not getattr(self.args, "no_browser", False),
+                    context_evidence=bool(context_hint),
+                )
+                self.investigation_decisions.append(decision.to_dict())
+                self._last_decision = decision
+                self.state.extra["investigation_decisions"] = self.investigation_decisions[-500:]
+            except Exception:
+                pass
+            self.diff_observations.append(obs.to_dict())
+            self.state.extra["diff_observations"] = self.diff_observations[-500:]
+            self.state.extra["marker_registry"] = self.markers.export_state()
+        except Exception as exc:
+            self.console.debug(f"Differential observation failed: {exc}")
+
+    def _persist_finding_evidence(self, finding: Finding) -> None:
+        try:
+            self._persist_marker_state()
+            scan = {
+                "target": self.target,
+                "run_seed": getattr(self, "run_seed", ""),
+                "budget": self.budget.snapshot() if getattr(self, "budget", None) else {},
+                "diff_observations": self.diff_observations[-50:],
+                "marker_count": len(getattr(self.markers, "_by_marker", {})),
+            }
+            self.evidence_store.save_finding_bundle(finding, scan=scan)
+        except Exception as exc:
+            self.console.debug(f"Evidence bundle save failed for {getattr(finding,'finding_id','')}: {exc}")
+
     def add_finding(self, finding: Finding) -> bool:
         if not enforce_finding_policy(finding):
             self.console.debug(
                 f"Dropped malformed finding: kind={finding.kind!r} url={finding.url!r}"
             )
             return False
+        # Evidence-state normalization/guard (backward compatible).
+        if not getattr(finding, "root_cause_key", ""):
+            finding.root_cause_key = finding.dedupe_key()
+        if getattr(finding, "evidence_level", -1) < 0:
+            finding.evidence_level = finding._default_evidence_level()
+        if not getattr(finding, "evidence_state", ""):
+            finding.evidence_state = finding._default_evidence_state()
+        # Hard guard: "confirmed" requires execution evidence level.
+        if str(getattr(finding, "confidence", "")).lower() == "confirmed" and int(getattr(finding, "evidence_level", 0)) < 3:
+            # keep as observed but not confirmed
+            finding.evidence_state = "needs_review"
+            finding.confidence = "high"
+            finding.confidence_rationale = (finding.confidence_rationale or "") + " [downgraded: missing execution evidence]"
+        # Record transition/history
+        try:
+            history = list(getattr(finding, "state_history", []) or [])
+            history.append({
+                "timestamp": finding.timestamp,
+                "to": finding.evidence_state,
+                "evidence_level": finding.evidence_level,
+                "confidence": finding.confidence,
+            })
+            finding.state_history = history[-50:]  # type: ignore[attr-defined]
+        except Exception:
+            pass
         dedupe = finding.dedupe_key()
         existing = self._finding_index.get(dedupe)
         if existing is not None:
@@ -4153,6 +4968,7 @@ class XSSScanner(CrawlerMixin):
             self.stats.findings = len(self.findings)
             self.state.replace_finding(existing, finding)
             self.state.save(force=True)
+            self._persist_finding_evidence(finding)
             self.console.event("finding", target=self.target, finding=finding.to_dict())
             self.console.finding(finding)
             return True
@@ -4165,6 +4981,7 @@ class XSSScanner(CrawlerMixin):
         self.stats.findings = len(self.findings)
         self.state.add_finding(finding)
         self.state.save(force=True)
+        self._persist_finding_evidence(finding)
         self.console.event("finding", target=self.target, finding=finding.to_dict())
         self.console.finding(finding)
         return True
@@ -4201,10 +5018,17 @@ class XSSScanner(CrawlerMixin):
                     )
                     return
                 probe_url = merge_query(url, {name: f"{originals[name]}{payload}"})
+                probe_key = fingerprint_identity(f"{url}|{name}|crlf")
                 try:
                     response = await self.http.get(
-                        probe_url, cache=False, allow_redirects=False
+                        probe_url,
+                        cache=False,
+                        allow_redirects=False,
+                        test_id=self._test_id(url, name, "crlf", label),
+                        point_key=probe_key,
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     self.console.debug(
                         f"CRLF probe failed for {truncate(probe_url, 100)}: {exc}"
@@ -4300,11 +5124,16 @@ class XSSScanner(CrawlerMixin):
                     value = marker
                 probe_headers[header] = value
             try:
-                response = await self.http.get(url, headers=probe_headers)
+                response = await self.http.get(
+                    url,
+                    headers=probe_headers,
+                    test_id=self._test_id(url, "", "header_reflection"),
+                    point_key=self._fingerprint_identity(f"{url}|header|reflection"),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.console.debug(f"Header reflection probe failed for {truncate(url, 120)}: {exc}")
+                self._detector_failed("header_probe", exc, url=url)
                 continue
             if response.error or not response.text:
                 continue
@@ -4322,11 +5151,18 @@ class XSSScanner(CrawlerMixin):
                     self.payloads.render("<script>{m}</script>", token)
                 )
                 try:
-                    response = await self.http.get(url, headers={header: payload})
+                    response = await self.http.get(
+                        url,
+                        headers={header: payload},
+                        test_id=self._test_id(url, header, "header_validation"),
+                        point_key=self._fingerprint_identity(f"{url}|{header}|header"),
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self.console.debug(f"Header validation failed for {header}: {exc}")
+                    self._detector_failed(
+                        "header_probe", exc, stage="validation", url=url
+                    )
                     continue
                 if response.error or not response.text:
                     continue
@@ -4396,11 +5232,16 @@ class XSSScanner(CrawlerMixin):
             probe_jar[name] = marker
             cookie_header = "; ".join(f"{key}={value}" for key, value in probe_jar.items())
             try:
-                response = await self.http.get(url, headers={"Cookie": cookie_header})
+                response = await self.http.get(
+                    url,
+                    headers={"Cookie": cookie_header},
+                    test_id=self._test_id(url, name, "cookie_reflection"),
+                    point_key=self._fingerprint_identity(f"{url}|{name}|cookie"),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.console.debug(f"Cookie reflection probe failed for {name}: {exc}")
+                self._detector_failed("cookie_probe", exc, url=url)
                 continue
             if response.error or not response.text or marker not in response.text:
                 continue
@@ -4412,11 +5253,18 @@ class XSSScanner(CrawlerMixin):
             probe_jar[name] = payload
             cookie_header = "; ".join(f"{key}={value}" for key, value in probe_jar.items())
             try:
-                response = await self.http.get(url, headers={"Cookie": cookie_header})
+                response = await self.http.get(
+                    url,
+                    headers={"Cookie": cookie_header},
+                    test_id=self._test_id(url, name, "cookie_validation"),
+                    point_key=self._fingerprint_identity(f"{url}|{name}|cookie"),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.console.debug(f"Cookie validation failed for {name}: {exc}")
+                self._detector_failed(
+                    "cookie_probe", exc, stage="validation", url=url
+                )
                 continue
             if response.error or not response.text:
                 continue
@@ -4585,7 +5433,7 @@ class XSSScanner(CrawlerMixin):
 
             tracker = EnhancedSinkTracker()
         except Exception as exc:  # pragma: no cover - optional module
-            self.console.debug(f"Enhanced sink analysis unavailable: {exc}")
+            self._detector_failed("enhanced_sinks", exc, stage="init")
             tracker = None
         if tracker is not None:
             for script in scripts:
@@ -4594,7 +5442,7 @@ class XSSScanner(CrawlerMixin):
                 try:
                     matches = tracker.analyze(script.content, "application/javascript")
                 except Exception as exc:
-                    self.console.debug(f"Enhanced sink analysis failed for {url}: {exc}")
+                    self._detector_failed("enhanced_sinks", exc, url=url)
                     continue
                 for match in matches:
                     if tracker.get_sink_importance(match.sink) < 0.7:
@@ -4611,7 +5459,7 @@ class XSSScanner(CrawlerMixin):
 
             analyzer = StorageXSSAnalyzer()
         except Exception as exc:  # pragma: no cover - optional module
-            self.console.debug(f"Storage XSS analysis unavailable: {exc}")
+            self._detector_failed("storage_xss", exc, stage="init")
             analyzer = None
         if analyzer is not None:
             for script in scripts:
@@ -4620,7 +5468,7 @@ class XSSScanner(CrawlerMixin):
                 try:
                     vectors = analyzer.analyze(script.content)
                 except Exception as exc:
-                    self.console.debug(f"Storage XSS analysis failed for {url}: {exc}")
+                    self._detector_failed("storage_xss", exc, url=url)
                     continue
                 for vector in vectors:
                     finding = {
@@ -4666,8 +5514,10 @@ class XSSScanner(CrawlerMixin):
             from xoxss.analysis.service_worker import ServiceWorkerAnalyzer
 
             analyzer = ServiceWorkerAnalyzer()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # pragma: no cover - optional module
-            self.console.debug(f"Service worker analysis unavailable: {exc}")
+            self._detector_failed("service_worker", exc, stage="init")
             return
         for sw_url in sw_urls[:3]:
             if not self.scope.in_scope(sw_url):
@@ -4677,8 +5527,10 @@ class XSSScanner(CrawlerMixin):
                 continue
             try:
                 vulnerabilities = analyzer.analyze(response.text, sw_url)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"Service worker analysis failed for {sw_url}: {exc}")
+                self._detector_failed("service_worker", exc, url=sw_url)
                 continue
             for vulnerability in vulnerabilities:
                 item = {
@@ -4749,7 +5601,9 @@ class XSSScanner(CrawlerMixin):
                         f"Framework bypass: {len(bypasses)} bypass payload(s) for {framework}"
                     )
         except Exception as exc:
-            self.console.debug(f"Framework bypass testing failed: {exc}")
+            self._detector_failed(
+                "framework_sinks", exc, stage="bypass testing", url=url
+            )
 
     async def _collect_dom_scripts(self, url: str, response: HttpResponse) -> List[DomScript]:
         """Extract page scripts, fetch remote bundles and run taint analyses."""
@@ -4774,8 +5628,10 @@ class XSSScanner(CrawlerMixin):
                     continue
                 try:
                     flows = analyze_js_taint(script.content, script.url or url)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    self.console.debug(f"AST taint analysis failed: {exc}")
+                    self._detector_failed("ast_taint", exc, url=url)
                     continue
                 self.stats.ast_flows += len(flows)
                 for flow in flows:
@@ -4795,8 +5651,10 @@ class XSSScanner(CrawlerMixin):
                     continue
                 try:
                     cst_flows = analyze_javascript_cst(script.content, script.url or url)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    self.console.debug(f"CST taint analysis failed: {exc}")
+                    self._detector_failed("cst_taint", exc, url=url)
                     continue
                 for flow in cst_flows:
                     self._record_taint_flow(script.url or url, flow, source="cst")
@@ -4806,11 +5664,15 @@ class XSSScanner(CrawlerMixin):
                 if not script.content:
                     continue
                 try:
-                    dfg_flows = self.dfg_slicer.analyze_script(script.content, script.url or url)
+                    dfg_flows = self.dfg_slicer.analyze_script(
+                        script.content, script.url or url, self.diagnostics
+                    )
                     for flow in dfg_flows:
                         self._record_taint_flow(script.url or url, flow)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    self.console.debug(f"DFG slice analysis failed: {exc}")
+                    self._detector_failed("dfg_slicer", exc, url=url)
         return scripts
 
     async def _analyze_script_sinks(
@@ -4837,8 +5699,10 @@ class XSSScanner(CrawlerMixin):
                                 'origin_validated': vuln.has_origin_validation,
                                 'description': vuln.description,
                             })
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
-                        self.console.debug(f"postMessage analysis failed: {exc}")
+                        self._detector_failed("postmessage", exc, url=url)
                 if self.args.websocket:
                     try:
                         for vuln in WebSocketAnalyzer().analyze_websocket_handlers(
@@ -4850,8 +5714,10 @@ class XSSScanner(CrawlerMixin):
                                 'location': vuln.location[:160],
                                 'description': vuln.description,
                             })
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
-                        self.console.debug(f"WebSocket analysis failed: {exc}")
+                        self._detector_failed("websocket", exc, url=url)
             if self.postmessage_findings or self.websocket_findings:
                 self.console.debug(
                     f"postMessage/WebSocket sinks on {url}: "
@@ -4906,8 +5772,10 @@ class XSSScanner(CrawlerMixin):
                         f"DOM clobbering ({vuln.clobbering_type.value}): "
                         f"{vuln.target_property} @ {truncate(url, 90)}"
                     )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"DOM clobbering analysis failed: {exc}")
+                self._detector_failed("dom_clobbering", exc, url=url)
 
         # --file-upload: look for upload forms so the operator gets an endpoint list
         if self.args.file_upload and response.text:
@@ -4916,9 +5784,11 @@ class XSSScanner(CrawlerMixin):
             try:
                 if FileUploadAnalyzer().detect_file_upload_endpoint(response.text):
                     self.file_upload_findings.append({'url': url})
-                    self.console.info(f"File upload form found: {url}", important=False)
+                    self.console.debug(f"File upload form found: {url}")
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"File upload analysis failed: {exc}")
+                self._detector_failed("file_upload", exc, url=url)
 
     def _report_static_dom_candidates(
         self, url: str, candidates: Sequence[Dict[str, str]]
@@ -5030,6 +5900,8 @@ class XSSScanner(CrawlerMixin):
                         )
                     )
                     return True
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.console.debug(f"DOM verification error: {exc}")
                 return True
@@ -5105,6 +5977,8 @@ class XSSScanner(CrawlerMixin):
                         )
                     )
                     return
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.console.debug(f"DOM {source_name} source verification error: {exc}")
 
@@ -5141,7 +6015,7 @@ class XSSScanner(CrawlerMixin):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.console.debug(f"Fragment probe failed: {str(exc)[:160]}")
+                self._detector_failed("fragment_probe", exc, url=url)
                 continue
             evidence = str(hit.get("evidence") or "")
             sink = str(hit.get("sink") or "")
@@ -5208,7 +6082,13 @@ class XSSScanner(CrawlerMixin):
                 query.append((endpoint.callback_param, payload))
             test_url = urlunsplit(parts._replace(query=urlencode(query)))
 
-            result = await self.http.get(test_url)
+            result = await self.http.get(
+                test_url,
+                test_id=self._test_id(test_url, endpoint.callback_param, "jsonp"),
+                point_key=self._fingerprint_identity(
+                    f"{endpoint.url}|{endpoint.callback_param}|jsonp"
+                ),
+            )
             if result.error or not result.text:
                 continue
             # Strict evidence policy: the callback must be injected into an
@@ -5291,6 +6171,8 @@ class XSSScanner(CrawlerMixin):
                     extra_payloads = automator.generate_bypass_payloads(applicable, marker)
                     for bp in extra_payloads:
                         self.console.debug(f"Automated CSP vector: {bp[:60]}...")
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     pass
 
@@ -5324,7 +6206,7 @@ class XSSScanner(CrawlerMixin):
             if not analyzer.detect_graphql_endpoint(url, body):
                 return
         except Exception as exc:
-            self.console.debug(f"GraphQL detection failed for {url}: {exc}")
+            self._detector_failed("graphql", exc, url=url)
             return
         if any(item.get("url") == url for item in self.graphql_endpoints):
             return
@@ -5344,7 +6226,7 @@ class XSSScanner(CrawlerMixin):
                 analyzer.test_subscription_xss(marker),
             ]
         except Exception as exc:
-            self.console.debug(f"GraphQL XSS vector generation failed for {url}: {exc}")
+            self._detector_failed("graphql_xss", exc, url=url)
         self.graphql_endpoints.append({
             'url': url,
             'introspection': introspection_open,
@@ -5353,7 +6235,7 @@ class XSSScanner(CrawlerMixin):
         if introspection_open:
             self.console.warn(f"GraphQL introspection enabled: {url}")
         else:
-            self.console.info(f"GraphQL endpoint found: {url}", important=False)
+            self.console.debug(f"GraphQL endpoint found: {url}")
     
     async def _analyze_cors(self, url: str) -> None:
         """Analyze CORS headers for misconfigurations."""
@@ -5430,7 +6312,7 @@ class XSSScanner(CrawlerMixin):
                 for prop in sorted(props)[:5]
             ]
         except Exception as exc:
-            self.console.debug(f"DOM clobbering payload generation failed: {exc}")
+            self._detector_failed("dom_clobbering", exc, stage="payload generation")
             return []
 
     async def _detect_mxss(self, url: str, js_content: str) -> None:
@@ -5563,6 +6445,7 @@ class XSSScanner(CrawlerMixin):
         payload_token: str,
         result: HttpResponse,
         payload_info: ReflectionInfo,
+        point_context: str = "",
     ) -> bool:
         """Persist one payload and verify it executes on a re-rendered page.
 
@@ -5619,8 +6502,10 @@ class XSSScanner(CrawlerMixin):
                     )
                 else:
                     stored_cross_session = False
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"Stored alt-session check failed: {exc}")
+                self._detector_failed("stored_alt_session", exc, url=stored_page)
                 stored_cross_session = None
 
         # Execution verification in browser for stored XSS: never report as
@@ -5665,7 +6550,7 @@ class XSSScanner(CrawlerMixin):
                             if payload_token in dialog:
                                 stored_dialog_text = dialog
                                 break
-                        hit = BrowserEngine._match(browser_data, payload_token)
+                        hit = match_token(browser_data, payload_token)
                         if (hit and hit.get("executed") == "yes") or stored_dialog_text:
                             stored_executed = True
                             stored_evidence = (
@@ -5679,8 +6564,12 @@ class XSSScanner(CrawlerMixin):
                     if stored_executed:
                         target_path = self.screenshot_dir / f"stored-{payload_token}.png"
                         stored_screenshot = await browser.screenshot(str(target_path))
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                self.console.debug(f"Stored XSS browser validation error: {exc}")
+                self._detector_failed(
+                    "stored_browser", exc, stage="browser validation", url=stored_page
+                )
 
         if stored_executed:
             self.add_finding(
@@ -5701,7 +6590,8 @@ class XSSScanner(CrawlerMixin):
                             else ""
                         )
                     ),
-                    context=stored_info.context if stored_info else payload_info.context,
+                    context=point_context
+                    or (stored_info.context if stored_info else payload_info.context),
                     detail="Persistence and execution confirmed in headless browser",
                     screenshot=stored_screenshot,
                     poc_url=stored_page,
@@ -5741,7 +6631,8 @@ class XSSScanner(CrawlerMixin):
                         f"({stability_note}), but browser execution was not observed. "
                         "Treat as stored-XSS evidence and confirm manually."
                     ),
-                    context=stored_info.context if stored_info else payload_info.context,
+                    context=point_context
+                    or (stored_info.context if stored_info else payload_info.context),
                     detail=(
                         "Persistence verified over HTTP; execution not confirmed in "
                         "browser. Reported as stored evidence, not reflected XSS."
@@ -5775,7 +6666,8 @@ class XSSScanner(CrawlerMixin):
                         "Persistence verified over HTTP in executable HTML context "
                         f"({stability_note}), but browser execution was not observed."
                     ),
-                    context=stored_info.context if stored_info else payload_info.context,
+                    context=point_context
+                    or (stored_info.context if stored_info else payload_info.context),
                     detail="Persistence verified over HTTP; execution not confirmed in browser",
                     poc_url=stored_page,
                     poc_command=stored_poc_command,
@@ -5815,7 +6707,12 @@ class XSSScanner(CrawlerMixin):
             # server-side persistence.
             if token in page or payload in page:
                 continue
-            response = await self.http.get(page, cache=False)
+            response = await self.http.get(
+                page,
+                cache=False,
+                test_id=self._test_id(page, point.param, "stored"),
+                point_key=self._candidate_id_for_point(point),
+            )
             if response.error or not response.text:
                 continue
             # Gate 1: Drop error responses (4xx, 5xx) that merely reflect parameters
@@ -5836,7 +6733,13 @@ class XSSScanner(CrawlerMixin):
                 # durable server-side storage.
                 stable = False
                 try:
-                    confirm = await self.http.get(page, cache=False)
+                    confirm = await self.http.get(
+                        page,
+                        cache=False,
+                        test_id=self._test_id(page, point.param, "stored_confirm"),
+                        point_key=self._candidate_id_for_point(point),
+                        confirmation=True,
+                    )
                     if (
                         not confirm.error
                         and confirm.text
@@ -5850,6 +6753,8 @@ class XSSScanner(CrawlerMixin):
                         stable = bool(
                             confirm_info.reflected and confirm_info.executable
                         )
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     stable = False
                 self._stored_hit_response = response
@@ -5926,259 +6831,17 @@ class XSSScanner(CrawlerMixin):
         self.console.raw("")
         return True
 
-    def print_summary(self) -> None:
-        if self.console.quiet:
-            return
-        stats = self.stats
-        console = self.console
-        console.raw("")
-        console.rule("scan summary")
-        console.raw("")
-
-        confidence_counts = Counter(
-            finding.confidence or "low" for finding in self.findings
-        )
-        total = len(self.findings)
-        tally = " / ".join(
-            f"{confidence_counts[level]} {level}"
-            for level in CONFIDENCE_LEVELS
-            if confidence_counts[level]
-        )
-        finding_style = f"{bcolors.FAIL}{bcolors.BOLD}" if total else bcolors.GREY
-        header = [
-            ("TARGET", self.target, ""),
-            ("DURATION", fmt_duration(stats.elapsed), ""),
-            (
-                "FINDINGS",
-                f"{total}" + (f"  [{tally}]" if tally else ""),
-                finding_style,
-            ),
-            ("PAYLOADS TESTED", f"{stats.payloads} / {stats.payload_pool or 'unknown'}", ""),
-        ]
-        header_width = max(len(label) for label, _, _ in header)
-        for label, value, style in header:
-            reset = bcolors.ENDC if style else ""
-            console.raw(
-                f"  {bcolors.DIM}{label.rjust(header_width)}{bcolors.ENDC}  "
-                f"{style}{value}{reset}"
-            )
-        console.raw("")
-
-        rows = [
-            ("URLs scanned", f"{stats.urls_done}/{stats.urls_total}"),
-            ("Endpoints", str(len(self.endpoints))),
-            ("Subdomains", str(stats.subdomains)),
-            ("Passive URLs", str(stats.passive_urls)),
-            ("Fuzz hits / params", f"{stats.fuzzed_paths} / {stats.discovered_params}"),
-            ("JS files / secrets", f"{stats.js_files} / {stats.js_exposures}"),
-            (
-                "Access bypasses",
-                f"{stats.access_bypasses} ({stats.bypass_attempts} probe(s))",
-            ),
-            ("AST taint flows", str(stats.ast_flows)),
-            ("OOB markers / hits", f"{stats.oob_registered} / {stats.oob_hits}"),
-            ("External findings", str(stats.external_findings)),
-            ("Injection points", str(stats.points)),
-            ("Payloads sent", str(stats.payloads)),
-            ("HTTP requests", str(stats.requests)),
-            ("HTTP errors", str(stats.errors)),
-            ("Redirects blocked", str(stats.redirects_blocked)),
-            ("Dangling markup", str(stats.dangling_hits)),
-            ("Response splitting", str(stats.response_splitting_hits)),
-            ("Truncated responses", str(stats.truncated_responses)),
-            ("Browser checks", str(stats.browser_checks)),
-            ("WAF", self.waf.label()),
-            ("Vulnerable libs", str(len(self.vulnerable_libs))),
-            ("JSONP findings", str(len(self.jsonp_findings))),
-            ("CSP issues", str(len(self.csp_issues))),
-            ("CORS issues", str(len(self.cors_issues))),
-            ("Trusted Types issues", str(len(self.policy_issues))),
-            ("DOM clobbering", str(len(self.dom_clobber_findings))),
-            ("postMessage sinks", str(len(self.postmessage_findings))),
-            ("WebSocket sinks", str(len(self.websocket_findings))),
-            ("Storage sinks", str(len(self.storage_findings))),
-            ("Service workers", str(len(self.service_worker_findings))),
-            ("Frameworks", ", ".join(sorted(self.detected_frameworks)) or "none"),
-            ("File upload forms", str(len(self.file_upload_findings))),
-            ("GraphQL endpoints", str(len(self.graphql_endpoints))),
-            ("State file", str(self.state.path) if self.state.enabled else "disabled"),
-        ]
-        label_width = max(len(label) for label, _ in rows)
-        waf_label = self.waf.label().strip().lower()
-        waf_clear = waf_label in ("", "none", "none detected", "not detected")
-
-        def value_style(label: str, value: str) -> str:
-            if label == "WAF" and not waf_clear:
-                return bcolors.WARNING
-            if label in (
-                "HTTP errors",
-                "Truncated responses",
-                "Redirects blocked",
-                "Dangling markup",
-                "Response splitting",
-            ) and value not in ("0", ""):
-                return bcolors.WARNING
-            if (
-                label in ("Vulnerable libs", "External findings", "JSONP findings")
-                and value not in ("0", "")
-            ):
-                return bcolors.WARNING
-            if label == "State file" and value == "disabled":
-                return bcolors.GREY
-            return ""
-
-        def render_row(label: str, value: str) -> str:
-            style = value_style(label, value)
-            reset = bcolors.ENDC if style else ""
-            return (
-                f"  {bcolors.DIM}{label.rjust(label_width)}{bcolors.ENDC}  "
-                f"{style}{value}{reset}"
-            )
-
-        rendered = [render_row(label, value) for label, value in rows]
-        visible = [strip_ansi(item) for item in rendered]
-        half = (len(rendered) + 1) // 2
-        left, right = rendered[:half], rendered[half:]
-        left_visible, right_visible = visible[:half], visible[half:]
-        column_width = max((len(item) for item in left_visible), default=0) + 4
-        right_width = max((len(item) for item in right_visible), default=0)
-        if console._width() >= column_width + right_width + 2:
-            for index, row in enumerate(left):
-                gap = " " * max(1, column_width - len(left_visible[index]))
-                other = right[index] if index < len(right) else ""
-                console.raw(row + gap + other)
-        else:
-            for row in rendered:
-                console.raw(row)
-
-        console.raw("")
-        glyph = _ui.glyphs()["tick"] if _ui is not None else "ok"
-        if total:
-            console.raw(
-                f"  {bcolors.FAIL}{bcolors.BOLD}{glyph} {total} evidence-backed "
-                f"finding(s){bcolors.ENDC}  "
-                f"{bcolors.DIM}replay: xoxss --replay <finding-id>{bcolors.ENDC}"
-            )
-        else:
-            console.raw(
-                f"  {bcolors.OKGREEN}{glyph} no findings in this pass{bcolors.ENDC}"
-            )
-            console.raw(
-                f"  {bcolors.GREY}add --blind/--interactsh for out-of-band coverage; "
-                f"--report-reflections surfaces inert leads{bcolors.ENDC}"
-            )
-
-        if self.findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}XSS findings{bcolors.ENDC}")
-            ordered = {"confirmed": 0, "high": 1, "medium": 2, "low": 3}
-            for finding in sorted(
-                self.findings, key=lambda item: ordered.get(item.confidence, 9)
-            ):
-                colour = {
-                    "confirmed": bcolors.FAIL,
-                    "high": bcolors.OKGREEN,
-                    "medium": bcolors.WARNING,
-                    "low": bcolors.GREY,
-                }.get(finding.confidence, bcolors.ENDC)
-                console.raw(
-                    f"  {colour}[{finding.confidence.upper()}]{bcolors.ENDC} "
-                    f"{finding.kind} - {finding.parameter} ({finding.method})"
-                )
-                console.raw(
-                    f"      {truncate(finding.url, 150)}  "
-                    f"{bcolors.DIM}id={finding.finding_id}{bcolors.ENDC}"
-                )
-
-        if self.vulnerable_libs:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}Vulnerable JavaScript libraries{bcolors.ENDC}")
-            for vuln in self.vulnerable_libs:
-                colour = {
-                    "high": bcolors.FAIL,
-                    "medium": bcolors.WARNING,
-                    "low": bcolors.GREY,
-                }.get(vuln.severity, bcolors.ENDC)
-                console.raw(
-                    f"  {colour}[{vuln.severity}]{bcolors.ENDC} "
-                    f"{vuln.name} {vuln.version} - {vuln.cve}"
-                )
-                console.raw(f"      {truncate(vuln.url, 160)}")
-
-        if self.jsonp_findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}JSONP XSS findings{bcolors.ENDC}")
-            for finding in self.jsonp_findings[:5]:
-                console.raw(f"  URL: {truncate(finding['url'], 120)}")
-                console.raw(f"  Callback: {finding['callback_param']}")
-
-        if self.csp_issues:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}CSP bypass opportunities{bcolors.ENDC}")
-            for issue in self.csp_issues[:5]:
-                console.raw(f"  URL: {truncate(issue['url'], 120)}")
-                for sub_issue in issue["issues"][:2]:
-                    console.raw(f"    - {sub_issue}")
-
-        if self.cors_issues:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}CORS misconfigurations{bcolors.ENDC}")
-            for issue in self.cors_issues[:5]:
-                console.raw(f"  URL: {truncate(issue['url'], 120)}")
-                for sub_issue in issue["issues"][:2]:
-                    console.raw(f"    - {sub_issue}")
-
-        if self.policy_issues:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}Trusted Types issues{bcolors.ENDC}")
-            for item in self.policy_issues[:5]:
-                console.raw(f"  URL: {truncate(item['url'], 120)}")
-                for sub_issue in item["issues"][:2]:
-                    console.raw(f"    - {sub_issue}")
-
-        if self.dom_clobber_findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}DOM clobbering{bcolors.ENDC}")
-            for item in self.dom_clobber_findings[:5]:
-                console.raw(
-                    f"  [{item['severity']}] {item['type']} "
-                    f"-> {item['property']}  ({truncate(item['url'], 110)})"
-                )
-
-        if self.postmessage_findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}postMessage sinks{bcolors.ENDC}")
-            for item in self.postmessage_findings[:5]:
-                validated = (
-                    "origin validated" if item["origin_validated"] else "NO origin check"
-                )
-                console.raw(
-                    f"  {item['sink']} ({validated}) - {truncate(item['url'], 110)}"
-                )
-
-        if self.websocket_findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}WebSocket sinks{bcolors.ENDC}")
-            for item in self.websocket_findings[:5]:
-                console.raw(f"  {item['sink']} - {truncate(item['url'], 110)}")
-                console.raw(f"      {truncate(item['location'], 140)}")
-
-        if self.file_upload_findings:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}File upload forms{bcolors.ENDC}")
-            for item in self.file_upload_findings[:5]:
-                console.raw(f"  {truncate(item['url'], 120)}")
-
-        if self.graphql_endpoints:
-            console.raw("")
-            console.raw(f"{bcolors.BOLD}GraphQL endpoints{bcolors.ENDC}")
-            for item in self.graphql_endpoints[:5]:
-                flag = (
-                    "introspection ENABLED"
-                    if item["introspection"]
-                    else "introspection off"
-                )
-                console.raw(f"  {flag} - {truncate(item['url'], 120)}")
+    def _detector_failed(
+        self,
+        detector: str,
+        error: Any,
+        *,
+        stage: str = "",
+        url: str = "",
+    ) -> None:
+        """Record a detector exception so it cannot pass for a clean result."""
+        failure = self.diagnostics.record(detector, error, stage=stage, url=url)
+        self.console.debug(f"{detector} {stage or 'analysis'} failed: {failure.error}")
 
     # -- reports ----------------------------------------------------------------------
     @property
@@ -6280,451 +6943,31 @@ def write_sarif_report(path: Path, scanner: XSSScanner) -> None:
 # CLI
 # --------------------------------------------------------------------------------------
 
-# god mode (--god / --yolo)
-# --------------------------------------------------------------------------------------
-
-_GOD_BROWSERS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
-    # kind -> (PATH command names, direct binary locations relative to install dirs)
-    "chrome": (
-        ("chrome", "chrome.exe", "google-chrome", "google-chrome-stable"),
-        (r"Google\Chrome\Application\chrome.exe",),
-    ),
-    "chromium": (
-        ("chromium", "chromium.exe", "chromium-browser"),
-        (r"Chromium\Application\chromium.exe",),
-    ),
-    "edge": (
-        ("msedge", "msedge.exe", "microsoft-edge", "microsoft-edge-stable"),
-        (r"Microsoft\Edge\Application\msedge.exe",),
-    ),
-    "firefox": (
-        ("firefox", "firefox.exe"),
-        (r"Mozilla Firefox\firefox.exe",),
-    ),
-}
-
-
-def _locate_browser(kind: str) -> Optional[str]:
-    """Find a local browser binary: PATH name first, then common install dirs."""
-    names, locations = _GOD_BROWSERS.get(kind, ((kind,), ()))
-    for name in names:
-        found = shutil.which(name)
-        if found:
-            return found
-    bases: List[Path] = []
-    if os.name == "nt":
-        for env in ("ProgramFiles", "ProgramFiles(x86)", "LocalAppData"):
-            value = os.environ.get(env)
-            if value and Path(value).is_dir():
-                bases.append(Path(value))
-    for relative in locations:
-        for base in bases:
-            candidate = base / relative
-            if candidate.is_file():
-                return str(candidate)
-    return None
-
-
-def _god_browser_choice() -> Optional[Tuple[str, Optional[str]]]:
-    """Best browser backend for god mode: Playwright first, then local engines."""
-    with suppress(Exception):
-        import playwright  # noqa: F401  # type: ignore[reportMissingImports]
-
-        return "playwright", None
-    for kind in ("chrome", "edge", "firefox", "chromium"):
-        binary = _locate_browser(kind)
-        if binary:
-            return kind, binary
-    return None
-
-
-def apply_god_preset(
-    args: argparse.Namespace,
-    console: "Console",
-    user_flags: Set[str],
-) -> None:
-    """``--god`` / ``--yolo``: every capability on, budgets at the ceiling.
-
-    God mode is the supreme preset: every HTTP-level scanner, static analyser,
-    browser verifier, out-of-band channel and corpus is enabled, and every
-    budget is raised.  Explicit command-line flags always win, including the
-    ``--no-*`` opt-outs, so ``--god --no-browser`` is still an HTTP-only scan
-    and ``--god --max-urls 500`` keeps the tighter budget.
-    """
-
-    def claimed(*flags: str) -> bool:
-        return any(flag in user_flags for flag in flags)
-
-    def enable(dest: str) -> None:
-        """Enable a capability unless the user passed its ``--no-*`` form."""
-        if not claimed(f"--no-{dest.replace('_', '-')}"):
-            setattr(args, dest, True)
-
-    def bump(attr: str, value: Any, flag: Optional[str] = None) -> None:
-        if flag and claimed(flag):
-            return
-        current = getattr(args, attr, None)
-        if current is None:
-            setattr(args, attr, value)
-        else:
-            setattr(args, attr, max(current, value))
-
-    recon = HAS_RECON
-
-    # -- discovery: map the whole attack surface first ------------------------------------
-    args.crawl = True
-    enable("discover")
-    args.discover_paths = True
-    bump("crawl_depth", 8, "--crawl-depth")
-    bump("max_urls", 5000, "--max-urls")
-    bump("js_files", 100, "--js-files")
-    bump("cluster_limit", 25, "--cluster-limit")
-    args.fuzz_paths = True
-    enable("fuzz")
-    args.fuzz_recursive = True
-    enable("fuzz_params")
-    bump("fuzz_targets", 24, "--fuzz-targets")
-    bump("fuzz_words", 300, "--fuzz-words")
-    bump("fuzz_param_limit", 40, "--fuzz-param-limit")
-    bump("fuzz_budget", 1500, "--fuzz-budget")
-    bump("fuzz_param_targets", 40, "--fuzz-param-targets")
-    enable("bypass_403")
-    args.bypass_aggressive = True
-    bump("bypass_attempts", 64, "--bypass-attempts")
-    if recon:
-        enable("subdomains")
-        enable("passive_urls")
-        enable("openapi")
-        enable("mine_params")
-        if args.subdomains:
-            args.allow_subdomains = True
-            bump("subdomain_brute", 100, "--subdomain-brute")
-
-    # -- injection: full corpus, every context, every encoding ----------------------------
-    bump("max_payloads", 24, "--max-payloads")
-    if getattr(args, "remote_payloads", True):
-        bump("payload_limit", 2500, "--payload-limit")
-    args.scan_headers = True
-    args.stored = True
-    bump("stored_pages", 30, "--stored-pages")
-    args.report_reflections = True
-    args.mutation_probes = True
-    args.adaptive_payloads = True
-    args.char_matrix = True
-    args.per_char_probe = True
-    enable("path_xss")
-    enable("dangling_markup")
-    enable("header_injection")
-    bump("header_injection_limit", 25, "--header-injection-limit")
-    bump("header_injection_budget", 1000, "--header-injection-budget")
-    bump("param_wordlist_limit", 150, "--param-wordlist-limit")
-
-    # -- analyzers: every static/HTTP-level detector --------------------------------------
-    args.polyglot = True
-    args.jsonp = True
-    args.csp_analyze = True
-    args.csp_bypass = True
-    args.cors_analyze = True
-    args.proto_pollution = True
-    args.mxss = True
-    args.smart_rate = True
-    args.dom_clobbering = True
-    args.trusted_types = True
-    args.graphql = True
-    args.graphql_xss = True
-    args.websocket = True
-    args.ws_active = True
-    args.file_upload = True
-    args.postmessage = True
-    enable("service_worker")
-    args.enhanced_sinks = True
-    args.storage_xss = True
-    args.framework_bypass = True
-    args.dom_source_probes = True
-    enable("dom")
-    enable("ast_analysis")
-    enable("check_libs")
-
-    # -- transport and verification -------------------------------------------------------
-    args.http2 = True
-    if HAS_HYBRID:
-        args.hybrid = True
-        args.oracle_verify = True
-
-    # -- network: aggressive but bounded ----------------------------------------------------
-    bump("threads", 32, "--threads")
-    bump("concurrency", 48, "--concurrency")
-    bump("timeout", 45.0, "--timeout")
-    bump("retries", 3, "--retries")
-
-    # -- browser / evidence -----------------------------------------------------------------
-    browser_off = bool(args.no_browser) or claimed("--no-browser")
-    http_only = claimed("--confirm") and str(getattr(args, "confirm", "")).lower() == "http"
-    if browser_off or http_only:
-        args.confirm = "http"
-    else:
-        if not claimed("--browser"):
-            choice = _god_browser_choice()
-            if choice is not None:
-                kind, binary = choice
-                args.browser = kind
-                if binary and not args.binary and not claimed("--binary"):
-                    args.binary = binary
-            else:
-                console.warn(
-                    "God mode: no local browser found - continuing HTTP-only (equivalent to --no-browser)"
-                )
-                args.no_browser = True
-                args.confirm = "http"
-    if not args.no_browser and not http_only:
-        bump("browser_workers", 3, "--browser-workers")
-        bump("browser_discovery_pages", 25, "--browser-discovery-pages")
-        args.headless = True
-        args.screenshot = True
-        args.browser_discovery = True
-        args.spa_crawl = True
-        args.fragment_xss = True
-
-    # -- AI fallback: only when a key is actually configured -------------------------------
-    if HAS_AI and not claimed("--no-ai") and not getattr(args, "ai", False):
-        ai_key = ""
-        with suppress(Exception):
-            ai_key = resolve_ai_key(getattr(args, "ai_key", None)) or ""
-        if ai_key:
-            args.ai = True
-            bump("ai_timeout", 90, "--ai-timeout")
-
-    # -- blind XSS / out-of-band -----------------------------------------------------------
-    configured_oob = bool(
-        getattr(args, "blind", None)
-        or getattr(args, "interactsh", None)
-        or getattr(args, "oob_poll", None)
-        or getattr(args, "oob_file", None)
-    )
-    if (
-        not configured_oob
-        and recon
-        and InteractshClient is not None
-        and not claimed("--interactsh")
-    ):
-        try:
-            import cryptography  # noqa: F401  # type: ignore[reportMissingImports]
-        except Exception:
-            console.warn("God mode: cryptography missing - automatic blind-XSS callbacks disabled")
-        else:
-            args.interactsh = "oast.pro"
-            bump("oob_wait", 60.0, "--oob-wait")
-
-    # -- external tools ---------------------------------------------------------------------
-    if (
-        HAS_RECON
-        and ExternalToolkit is not None
-        and not claimed("--no-external-tools")
-        and not getattr(args, "external_tools", False)
-    ):
-        tools: Dict[str, Any] = {}
-        with suppress(Exception):
-            tools = available_tools() or {}
-        if any(name in tools for name in ("dalfox", "nuclei", "subfinder", "gau", "katana", "arjun", "x8")):
-            args.external_tools = True
-
-
-
+# God-mode preset lives in :mod:`xoxss.god_mode` and is re-exported above
+# as ``apply_god_preset`` / ``_god_browser_choice`` / ``_locate_browser``.
 
 def build_parser() -> argparse.ArgumentParser:
     """Compatibility wrapper around the dedicated CLI parser module."""
     return _build_cli_parser(APP_NAME, VERSION, DEFAULT_STATE_DIR, USER_AGENT, TAMPERS.keys())
 
 
-def print_payloads() -> None:
-    for context in PayloadEngine.CONTEXTS:
-        print(f"\n[{context}]")
-        for template in DEFAULT_PAYLOADS[context]:
-            print(f"  {template}")
-    try:
-        with open(LAZY_PAYLOAD_FILE, "r", encoding="utf-8-sig", errors="replace") as handle:
-            bundled = sum(1 for line in handle if line.strip())
-    except OSError:
-        bundled = 0
-    print(
-        f"\n[Bundled LazyXss pack] {bundled} payload(s) at {LAZY_PAYLOAD_FILE} "
-        "(enabled by default; disable with --no-lazy-payloads)"
-    )
-    if catalog_total is not None and catalog_counts is not None:
-        print(
-            f"\n[Bundled repo catalog] {catalog_total()} payload(s) from {CATALOG_SOURCE}"
-        )
-        for category, count in catalog_counts().items():
-            print(f"  {category:<16} {count:>3} payload(s)")
-        print("  (dump every vector with --list-payload-catalog)")
-
-
-def print_payload_catalog() -> None:
-    """Dump every vector in the bundled brokep/XSS-Payloads catalog."""
-    if not PAYLOAD_CATALOG:
-        print("Bundled payload catalog unavailable.")
-        return
-    print(f"# Bundled payload catalog: {len(PAYLOAD_CATALOG)} payload(s)")
-    print(f"# Source: {CATALOG_SOURCE}")
-    current = ""
-    for entry in PAYLOAD_CATALOG:
-        if entry.category.value != current:
-            current = entry.category.value
-            print(f"\n[{current}]")
-        print(f"  {entry.payload}")
-
-
-def print_tampers() -> None:
-    print("Available tamper transforms:")
-    for name in sorted(TAMPERS):
-        print(f"  {name}")
-    print(f"  all  (chain: {' -> '.join(TAMPER_CHAINS['all'])})")
-
-
-def print_encoders() -> None:
-    if not HAS_RECON or describe_encoders is None:
-        print("Encoder registry unavailable (recon modules failed to import).")
-        return
-    print("Available encoders (use --encoder NAME, repeatable):")
-    print(describe_encoders())
+from xoxss.cli_display import (  # noqa: E402
+    print_encoders as print_encoders,
+    print_payload_catalog as print_payload_catalog,
+    print_payloads as print_payloads,
+    print_tampers as print_tampers,
+)
 
 
 def run_doctor(console: Console, args: argparse.Namespace) -> int:
     """Report whether this installation can run the requested features."""
-    problems = 0
-    warnings = 0
-
-    def report(status: str, name: str, detail: str) -> None:
-        nonlocal problems, warnings
-        if status == "fail":
-            problems += 1
-        elif status == "warn":
-            warnings += 1
-        colour = {"ok": bcolors.OKGREEN, "warn": bcolors.WARNING, "fail": bcolors.FAIL}[status]
-        if _ui is not None and _ui.enabled():
-            gl = _ui.glyphs()
-            glyph = {"ok": gl["tick"], "warn": gl["warn"], "fail": gl["cross"]}[status]
-            glyph_part = f"{colour}{glyph}{bcolors.ENDC} "
-        else:
-            glyph_part = ""
-        label_style = f"{colour}{status:<4}{bcolors.ENDC}"
-        console.raw(f"  {glyph_part}{label_style} {bcolors.GREY}{name:<20}{bcolors.ENDC} {detail}")
-
-    console.raw("")
-    console.rule("environment check")
-    console.raw(f"  {bcolors.DIM}{APP_NAME} {VERSION} - verifying the installation{bcolors.ENDC}")
-    console.raw("")
-
-    if sys.version_info >= (3, 9):
-        report("ok", "python", sys.version.split()[0])
-    else:
-        report("fail", "python", f"{sys.version.split()[0]} (>=3.9 required)")
-
-    for module, required, extra in (
-        ("aiohttp", True, "core HTTP engine"),
-        ("bs4", True, "HTML parsing"),
-        ("cryptography", False, "--interactsh decryption"),
-        ("playwright", False, "--browser playwright"),
-        ("selenium", False, "default browser backend"),
-        ("uvloop", False, "faster event loop (non-Windows)"),
-    ):
-        try:
-            __import__(module)
-        except Exception:
-            report("fail" if required else "warn", module, f"missing ({extra})")
-        else:
-            report("ok", module, extra)
-
-    if HAS_RECON:
-        tools = available_tools()
-        present = [name for name, path in tools.items() if path]
-    else:
-        present = []
-        report("warn", "recon modules", str(globals().get("_RECON_IMPORT_ERROR", "not importable")))
-    report(
-        "ok" if present else "warn",
-        "external tools",
-        ", ".join(present) if present else "none found (optional: subfinder/gau/katana/arjun/x8/dalfox/nuclei)",
+    return _run_doctor_impl(
+        console,
+        args,
+        has_recon=HAS_RECON,
+        recon_error=str(globals().get("_RECON_IMPORT_ERROR", "")),
     )
 
-    state_dir = Path(args.state_dir)
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        probe = state_dir / ".doctor-write-test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-    except OSError as exc:
-        report("fail", "state dir", f"{state_dir} not writable ({exc})")
-    else:
-        report("ok", "state dir", str(state_dir))
-
-    if args.no_browser:
-        report("ok", "browser", "disabled by --no-browser")
-    else:
-        backend = (args.browser or "firefox").lower()
-        if backend == "playwright":
-            try:
-                import playwright  # noqa: F401  # type: ignore[reportMissingImports]
-            except Exception:
-                report("fail", "browser", "--browser playwright but playwright is not installed")
-            else:
-                report("ok", "browser", "playwright (run: playwright install chromium)")
-        else:
-            try:
-                import selenium  # noqa: F401  # type: ignore[reportMissingImports]
-            except Exception:
-                report(
-                    "warn",
-                    "browser",
-                    f"{backend} needs selenium (pip install selenium); "
-                    "or use --browser playwright",
-                )
-            else:
-                report("ok", "browser", f"selenium/{backend}")
-
-    # Headed-mode diagnostics: a visible browser needs a display.
-    if os.name == "nt":
-        report("ok", "display", "Windows session (headed mode available)")
-    elif sys.platform == "darwin":
-        report("ok", "display", "macOS session (headed mode available)")
-    else:
-        display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or ""
-        if display:
-            report("ok", "display", f"{display}")
-        else:
-            report(
-                "warn",
-                "display",
-                "no DISPLAY/WAYLAND_DISPLAY; use --headless or `xvfb-run -a xoxss ...`",
-            )
-
-    # Chromium autodetection (used before Selenium Manager downloads a driver).
-    try:
-        from xoxss.core.browser import detect_chromium_binary, chromium_candidates
-
-        detected = detect_chromium_binary()
-    except Exception as exc:  # pragma: no cover - defensive
-        report("warn", "chromium", f"autodetection unavailable ({exc})")
-    else:
-        if detected:
-            report("ok", "chromium", detected)
-        else:
-            checked = ", ".join(chromium_candidates()[:4])
-            report(
-                "warn",
-                "chromium",
-                "no system Chromium found; Selenium Manager/Playwright will download one "
-                f"(checked: {checked}, ...)",
-            )
-
-    console.raw("")
-    if problems > 0:
-        console.error(f"{problems} required component(s) missing, {warnings} warning(s)")
-        return 1
-    console.ok(f"Ready. {warnings} optional warning(s).")
-    if _ui is not None and _ui.enabled():
-        console.raw(f"  {_ui.rule('')}")
-    return 0
 
 
 def install_uvloop() -> None:
@@ -6849,6 +7092,9 @@ async def run_mass(args: argparse.Namespace, console: Console) -> Tuple[int, int
         insecure=args.insecure,
         redirect_scope=lambda candidate: any(scope.in_scope(candidate) for scope in scopes),
         max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
+        cache_url=getattr(args, "cache_url", ""),
+        cache_ttl=getattr(args, "cache_ttl", 60.0),
+        cache_size=getattr(args, "cache_size", 512),
         http2=getattr(args, "http2", False),
         impersonate=getattr(args, "impersonate", None),
     )
@@ -6978,6 +7224,288 @@ async def run_mass(args: argparse.Namespace, console: Console) -> Tuple[int, int
     return 0, actionable
 
 
+def _build_param_http(
+    args: argparse.Namespace,
+    console: Console,
+    stats: ScanStats,
+    scopes: Sequence[Scope],
+) -> HttpEngine:
+    """HTTP engine used by the standalone parameter-audit mode."""
+    return HttpEngine(
+        console,
+        stats,
+        headers=XSSScanner._parse_headers(args.headers),
+        cookies=XSSScanner._parse_cookies(args.cookies, getattr(args, "cookie_file", None)),
+        timeout=args.timeout,
+        retries=args.retries,
+        rate=args.rate_limit,
+        concurrency=args.concurrency,
+        proxy=args.proxy,
+        insecure=args.insecure,
+        redirect_scope=lambda candidate: any(scope.in_scope(candidate) for scope in scopes),
+        max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
+        cache_url=getattr(args, "cache_url", ""),
+        cache_ttl=getattr(args, "cache_ttl", 60.0),
+        cache_size=getattr(args, "cache_size", 512),
+        http2=getattr(args, "http2", False),
+        impersonate=getattr(args, "impersonate", None),
+    )
+
+
+def _param_audit_source(args: argparse.Namespace, console: Console) -> str:
+    source = args.param_source or (
+        "none" if (args.param_input or args.param_data) else "wayback"
+    )
+    if source in ("passive", "both") and not HAS_RECON:
+        console.warn(
+            "Passive URL collection is unavailable; scanning the supplied targets only"
+        )
+        source = "wayback" if source == "both" else "none"
+    return source
+
+
+async def _read_param_input(
+    args: argparse.Namespace, console: Console
+) -> Optional[List[str]]:
+    if not args.param_input:
+        return []
+    try:
+        text = await asyncio.to_thread(
+            Path(args.param_input).read_text,
+            encoding="utf-8-sig",
+            errors="replace",
+        )
+    except OSError as exc:
+        console.error(f"Cannot read --param-input {args.param_input}: {exc}")
+        return None
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _param_domain(target: str, require_recon: bool = False) -> Optional[str]:
+    host = (
+        urlsplit(target if "://" in target else "http://" + target).hostname or ""
+    ).lower()
+    if not host:
+        return None
+    domain = host
+    if root_domain is not None and (HAS_RECON or not require_recon):
+        try:
+            domain = root_domain(host) or host
+        except Exception:
+            domain = host
+    return domain
+
+
+async def _collect_param_seeds(
+    args: argparse.Namespace,
+    console: Console,
+    targets: Sequence[str],
+    http: HttpEngine,
+    harvester: Any,
+) -> Tuple[Optional[List[str]], List[str], str]:
+    """Gather candidate URLs for the audit; ``None`` means the input failed."""
+    seed_urls: List[str] = []
+    source_errors: List[str] = []
+    source = _param_audit_source(args, console)
+
+    from_input = await _read_param_input(args, console)
+    if from_input is None:
+        return None, source_errors, source
+    seed_urls.extend(from_input)
+
+    for target in targets:
+        candidate_target = (
+            target
+            if target.lower().startswith(("http://", "https://"))
+            else "http://" + target
+        )
+        seed_urls.append(candidate_target)
+
+    if source in ("wayback", "both"):
+        seed_urls.extend(
+            await _collect_wayback_seeds(args, console, targets, harvester)
+        )
+
+    if source in ("passive", "both") and HAS_RECON and PassiveURLCollector is not None:
+        for target in targets:
+            domain = _param_domain(target)
+            if domain is None:
+                continue
+            try:
+                collected = await PassiveURLCollector(
+                    http,
+                    console,
+                    timeout=max(10.0, args.timeout * 2),
+                    limit=max(1, args.param_limit),
+                ).collect(domain)
+                seed_urls.extend(collected.urls)
+                source_errors.extend(collected.errors)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                source_errors.append(f"{domain}: {exc}"[:300])
+
+    return seed_urls, source_errors, source
+
+
+async def _collect_wayback_seeds(
+    args: argparse.Namespace,
+    console: Console,
+    targets: Sequence[str],
+    harvester: Any,
+) -> List[str]:
+    seeds: List[str] = []
+    attempted = 0
+    found_count = 0
+    for target in targets:
+        domain = _param_domain(target, require_recon=True)
+        if domain is None:
+            continue
+        attempted += 1
+        found = await harvester.wayback(
+            domain, include_subdomains=bool(args.param_subs)
+        )
+        found_count += len(found)
+        seeds.extend(found)
+    if attempted and not found_count:
+        console.warn(
+            "Wayback returned no URLs for the target, or the CDX API is unavailable; "
+            "use --param-input with a URL list to audit offline."
+        )
+    return seeds
+
+
+def _param_report_from_args(
+    args: argparse.Namespace,
+    console: Console,
+    seed_urls: Sequence[str],
+    harvester: Any,
+    source_errors: Sequence[str],
+) -> Optional[Any]:
+    if args.param_data:
+        # Accept either URL-encoded form data or a JSON object on the first seed.
+        if not seed_urls:
+            console.error("--param-data requires at least one target URL")
+            return None
+        try:
+            json_data = json.loads(args.param_data)
+        except Exception:
+            json_data = None
+        if isinstance(json_data, dict):
+            assert ReflectionProbe is not None
+            paths = ReflectionProbe._json_leaf_paths(json_data)
+            report = harvester.from_names(seed_urls[0], paths, source="json-post")
+        else:
+            try:
+                pairs = parse_qsl(args.param_data, keep_blank_values=True)
+            except Exception:
+                pairs = []
+            if not pairs:
+                console.error(
+                    "--param-data must be a form body such as 'user=test&pass=test' "
+                    "or a JSON object such as '{\"user\":\"test\"}'"
+                )
+                return None
+            report = harvester.from_pairs(seed_urls[0], pairs, source="post")
+    else:
+        report = harvester.harvest(seed_urls, domain="", source="audit")
+    report.errors.extend(source_errors)
+    return report
+
+
+def _print_param_results(
+    args: argparse.Namespace,
+    console: Console,
+    report: Any,
+    candidates: Sequence[Any],
+    reflected: Sequence[Any],
+) -> None:
+    console.info(
+        f"Parameter audit: {len(report.urls)} URL(s), {len(candidates)} parameter(s), "
+        f"{len(reflected)} reflecting",
+        important=True,
+    )
+    for candidate in candidates:
+        if args.quiet and not candidate.reflected:
+            continue
+        if candidate.reflected:
+            console.ok(
+                f"reflected: {candidate.name} "
+                f"(risk={candidate.risk}, hits={candidate.count}, "
+                f"context={candidate.context or 'unknown'})",
+                important=True,
+            )
+        else:
+            console.raw(
+                f"  candidate: {candidate.name} "
+                f"(risk={candidate.risk}, hits={candidate.count})"
+            )
+        if candidate.reflected and candidate.probe_url:
+            console.raw(f"      {candidate.probe_url}")
+        if args.verbose and candidate.evidence:
+            console.raw(f"      {candidate.evidence}")
+
+
+async def _write_param_outputs(
+    args: argparse.Namespace,
+    console: Console,
+    targets: Sequence[str],
+    source: str,
+    stats: ScanStats,
+    candidates: Sequence[Any],
+    report: Any,
+) -> None:
+    audit_payload: Dict[str, Any] = {
+        "tool": APP_NAME,
+        "version": VERSION,
+        "mode": "param-audit",
+        "finished": datetime.now(timezone.utc).isoformat(),
+        "targets": list(targets),
+        "source": source,
+        "stats": asdict(stats),
+        "candidates": [candidate.to_dict() for candidate in candidates],
+        "errors": report.errors,
+    }
+    if args.param_output:
+        output_path = Path(args.param_output)
+        try:
+            await asyncio.to_thread(output_path.parent.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(
+                output_path.write_text,
+                json.dumps(audit_payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            console.info(
+                f"Parameter audit JSON written to {output_path}", important=False
+            )
+        except OSError as exc:
+            console.warn(f"Cannot write parameter audit report {output_path}: {exc}")
+
+    if args.jsonl:
+        try:
+            jsonl_path = Path(args.jsonl)
+            await asyncio.to_thread(jsonl_path.parent.mkdir, parents=True, exist_ok=True)
+            lines = "".join(
+                json.dumps(candidate.to_dict(), ensure_ascii=False) + "\n"
+                for candidate in candidates
+            )
+
+            def append_lines() -> None:
+                with jsonl_path.open("a", encoding="utf-8") as handle:
+                    handle.write(lines)
+
+            await asyncio.to_thread(append_lines)
+            console.info(
+                f"Parameter audit JSONL written to {jsonl_path}", important=False
+            )
+        except OSError as exc:
+            console.warn(f"Cannot write parameter audit JSONL {args.jsonl}: {exc}")
+
+
 async def run_param_audit(args: argparse.Namespace, console: Console) -> Tuple[int, int]:
     """Collect candidate parameters (collector style) and probe reflection (Gxss style).
 
@@ -7006,22 +7534,7 @@ async def run_param_audit(args: argparse.Namespace, console: Console) -> Tuple[i
         Scope(target, args.allow_subdomains, args.include, args.exclude)
         for target in targets
     ]
-    http = HttpEngine(
-        console,
-        stats,
-        headers=XSSScanner._parse_headers(args.headers),
-        cookies=XSSScanner._parse_cookies(args.cookies, getattr(args, "cookie_file", None)),
-        timeout=args.timeout,
-        retries=args.retries,
-        rate=args.rate_limit,
-        concurrency=args.concurrency,
-        proxy=args.proxy,
-        insecure=args.insecure,
-        redirect_scope=lambda candidate: any(scope.in_scope(candidate) for scope in scopes),
-        max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
-        http2=getattr(args, "http2", False),
-        impersonate=getattr(args, "impersonate", None),
-    )
+    http = _build_param_http(args, console, stats, scopes)
     harvester = ParameterHarvester(
         http, console, limit=max(1, args.param_limit), timeout=max(10.0, args.timeout * 2)
     )
@@ -7033,109 +7546,20 @@ async def run_param_audit(args: argparse.Namespace, console: Console) -> Tuple[i
         batch_size=min(100, max(1, int(getattr(args, "param_batch_size", 100)))),
     )
 
-    seed_urls: List[str] = []
-    source_errors: List[str] = []
-    source = args.param_source or (
-        "none" if (args.param_input or args.param_data) else "wayback"
-    )
-    if source in ("passive", "both") and not HAS_RECON:
-        console.warn("Passive URL collection is unavailable; scanning the supplied targets only")
-        source = "wayback" if source == "both" else "none"
     try:
-        if args.param_input:
-            try:
-                text = await asyncio.to_thread(
-                    Path(args.param_input).read_text,
-                    encoding="utf-8-sig",
-                    errors="replace",
-                )
-                for line in text.splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        seed_urls.append(line)
-            except OSError as exc:
-                console.error(f"Cannot read --param-input {args.param_input}: {exc}")
-                return 1, 0
-
-        for target in targets:
-            candidate_target = target if target.lower().startswith(("http://", "https://")) else "http://" + target
-            seed_urls.append(candidate_target)
-
-        if source in ("wayback", "both"):
-            wayback_attempted = 0
-            wayback_found = 0
-            for target in targets:
-                host = (urlsplit(target if "://" in target else "http://" + target).hostname or "").lower()
-                if not host:
-                    continue
-                domain = host
-                if HAS_RECON and root_domain is not None:
-                    try:
-                        domain = root_domain(host) or host
-                    except Exception:
-                        domain = host
-                wayback_attempted += 1
-                found = await harvester.wayback(domain, include_subdomains=bool(args.param_subs))
-                wayback_found += len(found)
-                seed_urls.extend(found)
-            if wayback_attempted and not wayback_found:
-                console.warn(
-                    "Wayback returned no URLs for the target, or the CDX API is unavailable; "
-                    "use --param-input with a URL list to audit offline."
-                )
-
-        if source in ("passive", "both") and HAS_RECON and PassiveURLCollector is not None:
-            for target in targets:
-                host = (urlsplit(target if "://" in target else "http://" + target).hostname or "").lower()
-                if not host:
-                    continue
-                domain = host
-                if root_domain is not None:
-                    try:
-                        domain = root_domain(host) or host
-                    except Exception:
-                        domain = host
-                try:
-                    collected = await PassiveURLCollector(
-                        http,
-                        console,
-                        timeout=max(10.0, args.timeout * 2),
-                        limit=max(1, args.param_limit),
-                    ).collect(domain)
-                    seed_urls.extend(collected.urls)
-                    source_errors.extend(collected.errors)
-                except Exception as exc:
-                    source_errors.append(f"{domain}: {exc}"[:300])
+        seed_urls, source_errors, source = await _collect_param_seeds(
+            args, console, targets, http, harvester
+        )
     finally:
         await http.close()
+    if seed_urls is None:
+        return 1, 0
 
-    if args.param_data:
-        # Accept either URL-encoded form data or a JSON object on the first seed.
-        if not seed_urls:
-            console.error("--param-data requires at least one target URL")
-            return 1, 0
-        try:
-            json_data = json.loads(args.param_data)
-        except Exception:
-            json_data = None
-        if isinstance(json_data, dict):
-            paths = ReflectionProbe._json_leaf_paths(json_data)
-            report = harvester.from_names(seed_urls[0], paths, source="json-post")
-        else:
-            try:
-                pairs = parse_qsl(args.param_data, keep_blank_values=True)
-            except Exception:
-                pairs = []
-            if not pairs:
-                console.error(
-                    "--param-data must be a form body such as 'user=test&pass=test' "
-                    "or a JSON object such as '{\"user\":\"test\"}'"
-                )
-                return 1, 0
-            report = harvester.from_pairs(seed_urls[0], pairs, source="post")
-    else:
-        report = harvester.harvest(seed_urls, domain="", source="audit")
-    report.errors.extend(source_errors)
+    report = _param_report_from_args(
+        args, console, seed_urls, harvester, source_errors
+    )
+    if report is None:
+        return 1, 0
 
     if not report.candidates:
         console.warn(
@@ -7148,22 +7572,7 @@ async def run_param_audit(args: argparse.Namespace, console: Console) -> Tuple[i
     candidates = report.candidates[:max_checks]
     # The HTTP engine was closed after harvesting; reopen it for the probe pass
     # so the session lifetime stays explicit and testable.
-    http = HttpEngine(
-        console,
-        stats,
-        headers=XSSScanner._parse_headers(args.headers),
-        cookies=XSSScanner._parse_cookies(args.cookies, getattr(args, "cookie_file", None)),
-        timeout=args.timeout,
-        retries=args.retries,
-        rate=args.rate_limit,
-        concurrency=args.concurrency,
-        proxy=args.proxy,
-        insecure=args.insecure,
-        redirect_scope=lambda candidate: any(scope.in_scope(candidate) for scope in scopes),
-        max_response_bytes=getattr(args, "max_response_bytes", 5 * 1024 * 1024),
-        http2=getattr(args, "http2", False),
-        impersonate=getattr(args, "impersonate", None),
-    )
+    http = _build_param_http(args, console, stats, scopes)
     probe.http = http
     try:
         candidates = await probe.probe_candidates(candidates, data=args.param_data or "")
@@ -7175,71 +7584,8 @@ async def run_param_audit(args: argparse.Namespace, console: Console) -> Tuple[i
     reflected = [candidate for candidate in candidates if candidate.reflected]
     candidates.sort(key=lambda item: (not item.reflected, -item.count, item.name))
 
-    console.info(
-        f"Parameter audit: {len(report.urls)} URL(s), {len(candidates)} parameter(s), "
-        f"{len(reflected)} reflecting",
-        important=True,
-    )
-    for candidate in candidates:
-        if args.quiet and not candidate.reflected:
-            continue
-        if candidate.reflected:
-            console.ok(
-                f"reflected: {candidate.name} "
-                f"(risk={candidate.risk}, hits={candidate.count}, context={candidate.context or 'unknown'})",
-                important=True,
-            )
-        else:
-            console.raw(
-                f"  candidate: {candidate.name} (risk={candidate.risk}, hits={candidate.count})"
-            )
-        if candidate.reflected and candidate.probe_url:
-            console.raw(f"      {candidate.probe_url}")
-        if args.verbose and candidate.evidence:
-            console.raw(f"      {candidate.evidence}")
-
-    audit_payload: Dict[str, Any] = {
-        "tool": APP_NAME,
-        "version": VERSION,
-        "mode": "param-audit",
-        "finished": datetime.now(timezone.utc).isoformat(),
-        "targets": targets,
-        "source": source,
-        "stats": asdict(stats),
-        "candidates": [candidate.to_dict() for candidate in candidates],
-        "errors": report.errors,
-    }
-    if args.param_output:
-        output_path = Path(args.param_output)
-        try:
-            await asyncio.to_thread(output_path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(
-                output_path.write_text,
-                json.dumps(audit_payload, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            console.info(f"Parameter audit JSON written to {output_path}", important=False)
-        except OSError as exc:
-            console.warn(f"Cannot write parameter audit report {output_path}: {exc}")
-
-    if args.jsonl:
-        try:
-            jsonl_path = Path(args.jsonl)
-            await asyncio.to_thread(jsonl_path.parent.mkdir, parents=True, exist_ok=True)
-            lines = "".join(
-                json.dumps(candidate.to_dict(), ensure_ascii=False) + "\n"
-                for candidate in candidates
-            )
-
-            def append_lines() -> None:
-                with jsonl_path.open("a", encoding="utf-8") as handle:
-                    handle.write(lines)
-
-            await asyncio.to_thread(append_lines)
-            console.info(f"Parameter audit JSONL written to {jsonl_path}", important=False)
-        except OSError as exc:
-            console.warn(f"Cannot write parameter audit JSONL {args.jsonl}: {exc}")
-
+    _print_param_results(args, console, report, candidates, reflected)
+    await _write_param_outputs(args, console, targets, source, stats, candidates, report)
     return 0, len(reflected)
 
 

@@ -10,7 +10,7 @@ skewing when a method changes.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, AsyncContextManager, Dict, Optional, Protocol, Sequence
 
 
 class ConsoleLike(Protocol):  # pragma: no cover - structural typing
@@ -34,6 +34,44 @@ class HttpLike(Protocol):  # pragma: no cover - structural typing
         allow_redirects: bool = True,
         cache: bool = False,
     ) -> Any: ...
+
+
+class BrowserLike(Protocol):  # pragma: no cover - structural typing
+    """One page-driving engine, as the scan coordinator uses it.
+
+    Selenium and Playwright engines both implement this surface; a scripted
+    engine can implement it too, which is how the confirmation gates
+    (``validate_execution``, ``confirm_in_browser``, the stored-XSS path) are
+    tested without a driver.
+    """
+
+    navigation_count: int
+
+    async def start(self) -> bool: ...
+    async def stop(self) -> None: ...
+    def is_alive(self) -> bool: ...
+    async def navigate(self, url: str) -> str: ...
+    async def collect(self) -> Dict[str, Any]: ...
+    async def evaluate(self, script: str, arg: Any = None) -> Any: ...
+    async def check_token(
+        self, token: str, timeout: float = 2.5
+    ) -> Optional[Dict[str, str]]: ...
+    async def submit_form(
+        self, form_index: int, field_name: str, value: str
+    ) -> Dict[str, str]: ...
+    async def screenshot(self, path: str) -> str: ...
+
+
+class BrowserPoolLike(Protocol):  # pragma: no cover - structural typing
+    """A pool of ``BrowserLike`` engines leased one at a time."""
+
+    @property
+    def engines(self) -> Sequence[BrowserLike]: ...
+
+    def borrow(self) -> AsyncContextManager[BrowserLike]: ...
+
+    async def start(self) -> int: ...
+    async def stop(self) -> None: ...
 
 
 class HttpPostLike(HttpLike, Protocol):  # pragma: no cover - structural typing
