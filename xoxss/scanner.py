@@ -356,6 +356,7 @@ from xoxss.analysis.mutation_probe import (
 from xoxss.analysis.payload_grammar import assemble_variants
 from xoxss.engine.crawler import CrawlerMixin
 from xoxss.scan.briefing import BriefingMixin
+from xoxss.scan.dom_surface import DomSurfaceMixin
 from xoxss.scan.recon_ops import ReconMixin
 from xoxss.detection.dom_static import (
     DomScript,
@@ -406,7 +407,7 @@ def fingerprint_identity(material: str) -> str:
     return hashlib.sha256((material or "anonymous").encode("utf-8", "replace")).hexdigest()[:16]
 
 
-class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
+class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfaceMixin):
     def __init__(
         self,
         target: str,
@@ -2538,7 +2539,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
         if self.args.scan_headers:
             await self.test_headers(url)
         if self.args.dom:
-            await self.test_dom(url)
+            await self.test_dom(url, points)
         if getattr(self.args, "fragment_xss", False):
             await self.test_fragment(url)
         await self._run_optional_page_analyzers(url)
@@ -5136,7 +5137,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
                         f"Service worker sink ({vulnerability.event_type.value}) at {sw_url}"
                     )
 
-    async def test_dom(self, url: str) -> None:
+    async def test_dom(self, url: str, points: Optional[Sequence[Any]] = None) -> None:
         """Static DOM analysis plus browser confirmation of source/sink flows."""
         response = await self.http.get(url, cache=True)
         if response.error or not response.text or not HAS_BS4:
@@ -5156,6 +5157,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
 
         await self._analyze_script_sinks(url, scripts, response)
         self._report_static_dom_candidates(url, candidates)
+        try:
+            await self._test_dom_surface(url, response, scripts, points or [])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._detector_failed("dom_surface", exc, url=url)
 
         if not candidates and not inline_sink:
             return
@@ -5509,7 +5516,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin):
             ("localStorage", "(v) => { localStorage.setItem('xss', v); }", True),
             ("sessionStorage", "(v) => { sessionStorage.setItem('xss', v); }", True),
             ("window.name", "(v) => { window.name = v; }", True),
-            ("postMessage", "(v) => { window.postMessage(v, '*'); }", False),
+            # Spoofed cross-origin dispatch: a same-page postMessage carries
+            # the target's own origin, so origin-checked listeners would
+            # process it and produce a false cross-origin claim.  Dispatching
+            # with a foreign origin proves the handler lacks validation.
+            ("postMessage", "(v) => { window.dispatchEvent(new MessageEvent('message', {data: v, origin: 'https://evil.invalid'})); }", False),
+            ("postMessage (object)", "(v) => { window.dispatchEvent(new MessageEvent('message', {data: {value: v, data: v, params: {titleText: v}}, origin: 'https://evil.invalid'})); }", False),
         )
         for source_name, seed_script, reload_page in source_probes:
             if self._stop.is_set():

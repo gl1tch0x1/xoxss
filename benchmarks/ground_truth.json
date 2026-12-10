@@ -38,6 +38,10 @@
     "sanitized-dom-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Tainted value is rendered with textContent."},
     "static-token-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "Static page with no reflection at all."},
     "duplicate-discovery": {"expected": "finding", "classification": "vulnerable", "rationale": "Unescaped reflection in HTML text; the page also links to itself and hosts a GET form to itself, so crawling re-offers the same injection point."},
-    "capped-multi-param": {"expected": "finding", "classification": "vulnerable", "rationale": "Three independent parameters reflect unescaped on one endpoint; the case pins a per-endpoint investigation cap of 1."}
+    "capped-multi-param": {"expected": "finding", "classification": "vulnerable", "rationale": "Three independent parameters reflect unescaped on one endpoint; the case pins a per-endpoint investigation cap of 1."},
+    "dom-postmessage-checked-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "The message listener rejects any origin other than its own, so a cross-origin payload cannot reach the innerHTML sink."},
+    "dom-clobbering": {"expected": "finding", "classification": "vulnerable", "rationale": "The page loads a script from window.mGlobals.nuanceLaunchJS, a read-but-never-assigned global an attacker can clobber with named elements."},
+    "csp-jsonp-gadget": {"expected": "finding", "classification": "vulnerable", "rationale": "script-src 'self' is bypassed by a same-origin JSONP endpoint that reflects the callback parameter into a JavaScript response the page loads as a script."},
+    "dom-clipboard-paste": {"expected": "finding", "classification": "vulnerable", "rationale": "The paste handler writes clipboardData text/html directly to innerHTML without sanitization."}
   }
 }

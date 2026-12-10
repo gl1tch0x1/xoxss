@@ -38,12 +38,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
-    def respond(self, body: str, status: int = 200, content_type: str = "text/html; charset=utf-8") -> None:
+    def respond(self, body: str, status: int = 200, content_type: str = "text/html; charset=utf-8", headers: dict | None = None) -> None:
         payload = body.encode("utf-8", "replace")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -232,6 +234,53 @@ class Handler(BaseHTTPRequestHandler):
                 document.querySelector('#out').innerHTML = event.data;
               });
             </script>""")
+        elif parsed.path == "/dom-message-checked":
+            # Negative control: origin-checked listener — a spoofed
+            # cross-origin MessageEvent must be rejected.
+            self.respond("""<main id='out'></main><script>
+              addEventListener('message', event => {
+                if (event.origin !== location.origin) return;
+                document.querySelector('#out').innerHTML = event.data;
+              });
+            </script>""")
+        elif parsed.path == "/dom-paste":
+            self.respond("""<main id='out' tabindex='0'></main><script>
+              document.addEventListener('paste', event => {
+                const html = event.clipboardData && event.clipboardData.getData('text/html');
+                if (html) document.querySelector('#out').innerHTML = html;
+              });
+            </script>""")
+        elif parsed.path == "/clobber":
+            # DOM-clobbering sink: page loads a script from a read-but-never
+            # assigned global chain (window.mGlobals.nuanceLaunchJS).
+            self.respond(
+                f"<div id='slot'>{value}</div><script>"
+                "window.addEventListener('load', function () {"
+                "var s = document.createElement('script');"
+                "s.src = window.mGlobals && window.mGlobals.nuanceLaunchJS;"
+                "if (s.src) (document.head || document.documentElement).appendChild(s);"
+                "});"
+                "</script>"
+            )
+        elif parsed.path == "/api/jsonp":
+            callback = parse_qs(parsed.query, keep_blank_values=True).get("callback", [""])[0]
+            self.respond(
+                f"{callback}({json.dumps({'ok': True})});",
+                content_type="application/javascript; charset=utf-8",
+            )
+        elif parsed.path == "/csp-gadget-loader.js":
+            self.respond(
+                "const cb = new URLSearchParams(location.search).get('cb');"
+                "const s = document.createElement('script');"
+                "s.src = '/api/jsonp?callback=' + encodeURIComponent(cb || '');"
+                "document.body.appendChild(s);",
+                content_type="application/javascript; charset=utf-8",
+            )
+        elif parsed.path == "/csp-gadget":
+            self.respond(
+                "<main id='out'></main><script src=\"/csp-gadget-loader.js\"></script>",
+                headers={"Content-Security-Policy": "script-src 'self'"},
+            )
         elif parsed.path == "/dom-sanitized":
             # Negative control: the tainted value is rendered as text, never HTML.
             self.respond("""<main id='out'></main><script>
