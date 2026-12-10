@@ -2042,7 +2042,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
 
     def _record_secret(self, url: str, secret: Any) -> None:
         severity = str(getattr(secret, "severity", "medium") or "medium").lower()
-        confidence = "high" if severity in ("critical", "high") else "medium"
+        # Pattern hits on credential-like strings are unverified leads: most
+        # matches in large bundles are public identifiers, test fixtures or
+        # already-rotated values.  Severity stays in tags/evidence for triage.
+        confidence = "low"
         digest = hashlib.sha1(
             str(getattr(secret, "value", "")).encode("utf-8", "replace")
         ).hexdigest()[:10]

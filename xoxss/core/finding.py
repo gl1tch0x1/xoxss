@@ -79,10 +79,14 @@ def reflection_confidence(
             "HTTP evidence only (browser verification disabled)",
         )
     if available:
+        # The browser loaded the exact PoC and the payload did not execute:
+        # that is rejection evidence, not a medium finding.  Classified low
+        # so it is collected as an unverified lead (with --report-reflections)
+        # instead of inflating the findings list.
         return (
-            "medium",
-            "A browser was available and this candidate passed the execution "
-            "gate, but the browser did not observe execution.",
+            "low",
+            "A browser was available, this candidate passed the execution "
+            "gate, and the browser loaded it without observing execution.",
             "Browser verification attempted but did not confirm execution",
         )
     return (

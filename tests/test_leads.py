@@ -179,6 +179,44 @@ def test_smart_rate_limiter_does_not_collapse_on_answered_requests() -> None:
     assert burst.get_stats().error_rate < 0.3
 
 
+def test_browser_rejected_reflection_is_a_lead_not_a_medium_finding() -> None:
+    """Browser loaded the PoC and nothing executed: rejection evidence."""
+    from xoxss.core.finding import reflection_confidence
+    from xoxss.scan.reflection import ReflectionInfo
+
+    info = ReflectionInfo(
+        reflected=True,
+        executable=True,
+        context="html",
+        raw_specials=["<", ">", '"', "'"],
+    )
+    confidence, _rationale, _detail = reflection_confidence(
+        info, requested=True, available=True, content_type="text/html; charset=utf-8"
+    )
+    assert confidence == "low"
+
+
+def test_js_secret_pattern_hits_are_leads(tmp_path: Path) -> None:
+    scanner = _scanner(tmp_path)
+    secret = type(
+        "S",
+        (),
+        {
+            "severity": "critical",
+            "kind": "aws-key",
+            "value": "AKIAIOSFODNN7EXAMPLE",
+            "masked": lambda self: "AKIA****MPLE",
+            "context": "const k = 'AKIAIOSFODNN7EXAMPLE'",
+            "line": 4,
+        },
+    )()
+    scanner._record_secret("http://127.0.0.1:9/app.js", secret)
+    assert scanner.findings == []
+    assert [lead.kind for lead in scanner.leads] == ["JavaScript secret exposure"]
+    assert scanner.leads[0].confidence == "low"
+    assert "AKIAIOSFODNN7EXAMPLE" not in scanner.leads[0].evidence
+
+
 def test_tool_runner_times_out_a_wedged_child() -> None:
     """The deadline must cover stream collection, not just proc.wait()."""
     runner = ToolRunner(Console(quiet=True, log_file=None), timeout=30.0)

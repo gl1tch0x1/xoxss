@@ -51,6 +51,7 @@ class _Recorder:
     """A Console stand-in that keeps every rendered line."""
 
     quiet = False
+    verbose = False
 
     def __init__(self) -> None:
         self.lines: List[str] = []

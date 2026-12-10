@@ -175,7 +175,7 @@ def test_probe_dangling_emits_finding() -> None:
     assert handled is True
     assert scanner.stats.dangling_hits == 1
     assert scanner.findings[0].kind == "Dangling Markup Injection"
-    assert scanner.findings[0].confidence == "high"
+    assert scanner.findings[0].confidence == "medium"
 
 
 def test_probe_dangling_disabled_and_ineligible_contexts() -> None:

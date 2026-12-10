@@ -137,7 +137,7 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
             "external_parameters": scanner.state.extra.get("external_parameters", {}),
         },
         "oob": scanner.oob.to_dict() if scanner.oob is not None else {},
-        "external_findings": [item.to_dict() for item in scanner.external_findings],
+        "external_findings": [item.to_dict() for item in scanner.external_findings[:500]],
         "vulnerable_libraries": [
             {
                 "name": lib.name,
@@ -158,7 +158,7 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "websocket": scanner.websocket_findings,
         "file_upload": scanner.file_upload_findings,
         "graphql": scanner.graphql_endpoints,
-        "blind_markers": scanner.blind_markers,
+        "blind_markers": list(scanner.blind_markers)[:500],
         "findings": [finding.to_dict() for finding in iter_report_findings(scanner)],
         "findings_total": len(getattr(scanner, "findings", []) or []),
         # Unverified low-confidence candidates, kept apart from findings so
@@ -167,12 +167,12 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "leads": [finding.to_dict() for finding in iter_report_leads(scanner)],
         "leads_total": len(getattr(scanner, "leads", []) or []),
         "min_confidence": getattr(getattr(scanner, "args", None), "min_confidence", None),
-        "transformation_observations": scanner.mutation_findings[:1000],
+        "transformation_observations": scanner.mutation_findings[:300],
         "planner": {
             "enabled": bool(getattr(scanner, "planner_enabled", True)),
             "outcome": str(getattr(scanner, "outcome", "") or ""),
             "scheduler": _safe_scheduler_stats(scanner),
-            "test_plans": list(getattr(scanner, "test_plans", []) or [])[-500:],
+            "test_plans": list(getattr(scanner, "test_plans", []) or [])[-200:],
         },
         "audit": _audit_summary(scanner),
         "dom_surface": (scanner.state.extra.get("dom_surface") or {}),

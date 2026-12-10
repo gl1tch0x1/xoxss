@@ -359,12 +359,15 @@ class ProbeMixin:
                         f"{capture.captured_length} character(s) of following markup: "
                         f"{capture.captured_preview}"
                     ),
-                    confidence="high",
+                    # HTTP attribute-capture evidence only (no browser run):
+                    # real but unexecuted, so medium, not high.
+                    confidence="medium",
                     confidence_rationale=(
                         "The injected tag is parsed as a real element and its attribute "
                         "swallowed server-generated markup. A browser loads this element, "
                         "so replacing the same-page fragment with an attacker URL "
-                        "exfiltrates the captured content."
+                        "exfiltrates the captured content. Execution was not confirmed "
+                        "in a browser."
                     ),
                     context=info.context,
                     detail="dangling markup (attribute capture)",

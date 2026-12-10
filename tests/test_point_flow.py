@@ -156,7 +156,7 @@ def test_dangling_markup_is_the_fallback_when_only_capture_is_provable(
 
     assert engine.corpus_payloads, "payload corpus never ran"
     assert [finding.kind for finding in findings] == ["Dangling Markup Injection"]
-    assert findings[0].confidence == "high"
+    assert findings[0].confidence == "medium"
 
 
 def test_finding_reports_the_injection_context_not_the_payload_context(

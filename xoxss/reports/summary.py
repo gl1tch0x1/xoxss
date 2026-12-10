@@ -60,15 +60,18 @@ class SummaryMixin:
         self._print_detector_failures(stats)
         self._print_findings_section()
         self._print_leads_section()
-        self._print_vulnerable_libs_section()
-        self._print_jsonp_section()
-        self._print_issue_sections()
-        self._print_dom_clobber_section()
-        self._print_postmessage_section()
-        self._print_dom_surface_section()
-        self._print_websocket_section()
-        self._print_file_upload_section()
-        self._print_graphql_section()
+        if getattr(console, "verbose", False):
+            self._print_vulnerable_libs_section()
+            self._print_jsonp_section()
+            self._print_issue_sections()
+            self._print_dom_clobber_section()
+            self._print_postmessage_section()
+            self._print_dom_surface_section()
+            self._print_websocket_section()
+            self._print_file_upload_section()
+            self._print_graphql_section()
+        else:
+            self._print_observations_line()
 
     def _print_summary_header(self, stats: Any) -> int:
         console = self.console
@@ -298,6 +301,52 @@ class SummaryMixin:
                 f"  {bcolors.GREY}... and {len(leads) - 5} more "
                 f"(full list in the JSON report 'leads' array){bcolors.ENDC}"
             )
+
+    def _print_observations_line(self) -> None:
+        """Compact non-verbose rollup of auxiliary observation lists.
+
+        The per-list sections are verbose-only breakdowns; by default the
+        summary carries one counts line so a clean scan stays readable and
+        observation volume cannot drown the findings verdict.
+        """
+        items: List[str] = []
+
+        def add(label: str, value: Any) -> None:
+            try:
+                count = len(value) if value is not None else 0
+            except TypeError:
+                count = 0
+            if count:
+                items.append(f"{label} {count}")
+
+        add("vulnerable libs", getattr(self, "vulnerable_libs", None))
+        add("JSONP", getattr(self, "jsonp_findings", None))
+        add("CSP issues", getattr(self, "csp_issues", None))
+        add("CORS issues", getattr(self, "cors_issues", None))
+        add("Trusted Types issues", getattr(self, "policy_issues", None))
+        add("DOM clobbering", getattr(self, "dom_clobber_findings", None))
+        add("postMessage sinks", getattr(self, "postmessage_findings", None))
+        add("WebSocket sinks", getattr(self, "websocket_findings", None))
+        add("storage sinks", getattr(self, "storage_findings", None))
+        add("service workers", getattr(self, "service_worker_findings", None))
+        add("file upload forms", getattr(self, "file_upload_findings", None))
+        add("GraphQL endpoints", getattr(self, "graphql_endpoints", None))
+        extra = getattr(getattr(self, "state", None), "extra", {}) or {}
+        surface = extra.get("dom_surface") or {}
+        if isinstance(surface, dict):
+            add("clobber candidates", surface.get("clobber_candidates"))
+            add("PP candidates", surface.get("pp_candidates"))
+        add("CSP gadgets", extra.get("csp_gadgets"))
+        add("sanitizers", extra.get("dom_surface_sanitizers"))
+        if not items:
+            return
+        console = self.console
+        console.raw("")
+        console.raw(
+            f"{bcolors.BOLD}Observations{bcolors.ENDC} "
+            f"{bcolors.GREY}({'; '.join(items)}; full detail in reports, "
+            f"rerun with --verbose for the breakdown){bcolors.ENDC}"
+        )
 
     def _print_vulnerable_libs_section(self) -> None:
         if not self.vulnerable_libs:

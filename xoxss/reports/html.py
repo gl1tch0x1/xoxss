@@ -225,7 +225,7 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
 
     if scanner.vulnerable_libs:
         lib_rows = []
-        for lib in scanner.vulnerable_libs:
+        for lib in scanner.vulnerable_libs[:100]:
             lib_rows.append(
                 "<tr>"
                 f'<td><span class="badge {html_lib.escape(lib.severity)}">'
@@ -240,11 +240,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>Vulnerable JavaScript Libraries</h2>"
             "<table><thead><tr><th>Severity</th><th>Library</th><th>Version</th><th>CVE</th><th>URL</th></tr></thead>"
             "<tbody>" + "".join(lib_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.vulnerable_libs) - 100} more (see JSON report)</p>" if len(scanner.vulnerable_libs) > 100 else "")
         )
 
     if scanner.jsonp_findings:
         jsonp_rows = []
-        for finding in scanner.jsonp_findings:
+        for finding in scanner.jsonp_findings[:100]:
             jsonp_rows.append(
                 "<tr>"
                 f"<td><code>{html_lib.escape(truncate(finding['url'], 300))}</code></td>"
@@ -257,11 +258,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>JSONP XSS Findings</h2>"
             "<table><thead><tr><th>URL</th><th>Callback Parameter</th><th>PoC URL</th><th>Evidence</th></tr></thead>"
             "<tbody>" + "".join(jsonp_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.jsonp_findings) - 100} more (see JSON report)</p>" if len(scanner.jsonp_findings) > 100 else "")
         )
 
     if scanner.csp_issues:
         csp_rows = []
-        for issue in scanner.csp_issues:
+        for issue in scanner.csp_issues[:100]:
             issues_str = html_lib.escape(", ".join(issue['issues'][:2]))
             csp_rows.append(
                 "<tr>"
@@ -273,11 +275,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>CSP Bypass Opportunities</h2>"
             "<table><thead><tr><th>URL</th><th>Issues</th></tr></thead>"
             "<tbody>" + "".join(csp_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.csp_issues) - 100} more (see JSON report)</p>" if len(scanner.csp_issues) > 100 else "")
         )
 
     if scanner.cors_issues:
         cors_rows = []
-        for issue in scanner.cors_issues:
+        for issue in scanner.cors_issues[:100]:
             issues_str = html_lib.escape(", ".join(issue['issues'][:2]))
             cors_rows.append(
                 "<tr>"
@@ -289,11 +292,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>CORS Misconfigurations</h2>"
             "<table><thead><tr><th>URL</th><th>Issues</th></tr></thead>"
             "<tbody>" + "".join(cors_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.cors_issues) - 100} more (see JSON report)</p>" if len(scanner.cors_issues) > 100 else "")
         )
 
     if scanner.policy_issues:
         tt_rows = []
-        for item in scanner.policy_issues:
+        for item in scanner.policy_issues[:100]:
             tt_rows.append(
                 "<tr>"
                 f"<td><code>{html_lib.escape(truncate(item['url'], 300))}</code></td>"
@@ -304,11 +308,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>Trusted Types Issues</h2>"
             "<table><thead><tr><th>URL</th><th>Issues</th></tr></thead>"
             "<tbody>" + "".join(tt_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.policy_issues) - 100} more (see JSON report)</p>" if len(scanner.policy_issues) > 100 else "")
         )
 
     if scanner.dom_clobber_findings:
         clob_rows = []
-        for item in scanner.dom_clobber_findings:
+        for item in scanner.dom_clobber_findings[:100]:
             clob_rows.append(
                 "<tr>"
                 f'<td><span class="badge {html_lib.escape(item["severity"])}">'
@@ -324,11 +329,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<table><thead><tr><th>Severity</th><th>Type</th><th>Property</th>"
             "<th>Element</th><th>URL</th></tr></thead>"
             "<tbody>" + "".join(clob_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.dom_clobber_findings) - 100} more (see JSON report)</p>" if len(scanner.dom_clobber_findings) > 100 else "")
         )
 
     if scanner.postmessage_findings:
         pm_rows = []
-        for item in scanner.postmessage_findings:
+        for item in scanner.postmessage_findings[:100]:
             origin = "yes" if item['origin_validated'] else '<span class="badge high">no</span>'
             pm_rows.append(
                 "<tr>"
@@ -343,11 +349,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<table><thead><tr><th>Script</th><th>Sink</th><th>Origin Validated</th>"
             "<th>Description</th></tr></thead>"
             "<tbody>" + "".join(pm_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.postmessage_findings) - 100} more (see JSON report)</p>" if len(scanner.postmessage_findings) > 100 else "")
         )
 
     if scanner.websocket_findings:
         ws_rows = []
-        for item in scanner.websocket_findings:
+        for item in scanner.websocket_findings[:100]:
             ws_rows.append(
                 "<tr>"
                 f"<td><code>{html_lib.escape(truncate(item['url'], 300))}</code></td>"
@@ -361,11 +368,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<table><thead><tr><th>Script</th><th>Sink</th><th>Location</th>"
             "<th>Description</th></tr></thead>"
             "<tbody>" + "".join(ws_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.websocket_findings) - 100} more (see JSON report)</p>" if len(scanner.websocket_findings) > 100 else "")
         )
 
     if scanner.file_upload_findings:
         upload_rows = []
-        for item in scanner.file_upload_findings:
+        for item in scanner.file_upload_findings[:100]:
             upload_rows.append(
                 f'<tr><td><code>{html_lib.escape(truncate(item["url"], 300))}</code></td></tr>'
             )
@@ -373,11 +381,12 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>File Upload Forms</h2>"
             "<table><thead><tr><th>URL</th></tr></thead>"
             "<tbody>" + "".join(upload_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.file_upload_findings) - 100} more (see JSON report)</p>" if len(scanner.file_upload_findings) > 100 else "")
         )
 
     if scanner.graphql_endpoints:
         gql_rows = []
-        for item in scanner.graphql_endpoints:
+        for item in scanner.graphql_endpoints[:100]:
             flag = '<span class="badge high">enabled</span>' if item['introspection'] else "off"
             gql_rows.append(
                 "<tr>"
@@ -389,6 +398,7 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<h2>GraphQL Endpoints</h2>"
             "<table><thead><tr><th>URL</th><th>Introspection</th></tr></thead>"
             "<tbody>" + "".join(gql_rows) + "</tbody></table>"
+            + (f"<p>... and {len(scanner.graphql_endpoints) - 100} more (see JSON report)</p>" if len(scanner.graphql_endpoints) > 100 else "")
         )
 
     if iter_report_findings(scanner):

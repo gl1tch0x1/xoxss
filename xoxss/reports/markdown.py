@@ -96,57 +96,69 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
     if scanner.policy_issues:
         lines += ["## Trusted Types issues", "",
                   "| # | URL | Issue |", "|---|-----|-------|"]
-        for index, item in enumerate(scanner.policy_issues, 1):
+        for index, item in enumerate(scanner.policy_issues[:100], 1):
             lines.append(f"| {index} | {item['url']} | {'; '.join(item['issues'])} |")
+        if len(scanner.policy_issues) > 100:
+            lines.append(f"... and {len(scanner.policy_issues) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.dom_clobber_findings:
         lines += ["## DOM clobbering", "",
                   "| # | URL | Type | Property | Element | Severity |",
                   "|---|-----|------|----------|---------|----------|"]
-        for index, item in enumerate(scanner.dom_clobber_findings, 1):
+        for index, item in enumerate(scanner.dom_clobber_findings[:100], 1):
             lines.append(
                 f"| {index} | {item['url']} | {item['type']} | {item['property']} "
                 f"| {item['element'].replace('|', '%7C')} | {item['severity']} |"
             )
+        if len(scanner.dom_clobber_findings) > 100:
+            lines.append(f"... and {len(scanner.dom_clobber_findings) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.postmessage_findings:
         lines += ["## postMessage sinks", "",
                   "| # | Script | Sink | Origin validated | Description |",
                   "|---|--------|------|------------------|-------------|"]
-        for index, item in enumerate(scanner.postmessage_findings, 1):
+        for index, item in enumerate(scanner.postmessage_findings[:100], 1):
             origin = "yes" if item['origin_validated'] else "**no**"
             lines.append(
                 f"| {index} | {item['url']} | {item['sink']} | {origin} "
                 f"| {item['description'].replace('|', '%7C')} |"
             )
+        if len(scanner.postmessage_findings) > 100:
+            lines.append(f"... and {len(scanner.postmessage_findings) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.websocket_findings:
         lines += ["## WebSocket sinks", "",
                   "| # | Script | Sink | Snippet | Description |", "|---|--------|------|---------|-------------|"]
-        for index, item in enumerate(scanner.websocket_findings, 1):
+        for index, item in enumerate(scanner.websocket_findings[:100], 1):
             lines.append(
                 f"| {index} | {item['url']} | {item['sink']} "
                 f"| {item['location'].replace('|', '%7C')} "
                 f"| {item['description'].replace('|', '%7C')} |"
             )
+        if len(scanner.websocket_findings) > 100:
+            lines.append(f"... and {len(scanner.websocket_findings) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.file_upload_findings:
         lines += ["## File upload forms", ""]
-        for item in scanner.file_upload_findings:
+        for item in scanner.file_upload_findings[:100]:
             lines.append(f"- {item['url']}")
+        if len(scanner.file_upload_findings) > 100:
+            lines.append(f"... and {len(scanner.file_upload_findings) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.graphql_endpoints:
         lines += ["## GraphQL endpoints", "",
                   "| # | URL | Introspection open |", "|---|-----|--------------------|"]
-        for index, item in enumerate(scanner.graphql_endpoints, 1):
+        for index, item in enumerate(scanner.graphql_endpoints[:100], 1):
             lines.append(
                 f"| {index} | {item['url']} | {'**yes**' if item['introspection'] else 'no'} |"
             )
+        if len(scanner.graphql_endpoints) > 100:
+            lines.append(f"... and {len(scanner.graphql_endpoints) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.vulnerable_libs:
@@ -156,11 +168,13 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             "| # | Library | Version | Severity | CVE | URL |",
             "|---|---------|---------|----------|-----|-----|",
         ]
-        for index, lib in enumerate(scanner.vulnerable_libs, 1):
+        for index, lib in enumerate(scanner.vulnerable_libs[:100], 1):
             url = lib.url.replace("|", "%7C")
             lines.append(
                 f"| {index} | {lib.name} | {lib.version} | {lib.severity} | {lib.cve} | {url} |"
             )
+        if len(scanner.vulnerable_libs) > 100:
+            lines.append(f"... and {len(scanner.vulnerable_libs) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.jsonp_findings:
@@ -170,12 +184,14 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             "| # | URL | Callback Parameter | PoC URL | Evidence |",
             "|---|-----|-------------------|---------|---------|",
         ]
-        for index, finding in enumerate(scanner.jsonp_findings, 1):
+        for index, finding in enumerate(scanner.jsonp_findings[:100], 1):
             url = finding['url'].replace("|", "%7C")
             poc = str(finding.get('poc_url', '') or '').replace("|", "%7C")
             lines.append(
                 f"| {index} | {url} | {finding['callback_param']} | {poc} | {finding['evidence'][:80]} |"
             )
+        if len(scanner.jsonp_findings) > 100:
+            lines.append(f"... and {len(scanner.jsonp_findings) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.csp_issues:
@@ -185,10 +201,12 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             "| # | URL | Issues |",
             "|---|-----|-------|",
         ]
-        for index, issue in enumerate(scanner.csp_issues, 1):
+        for index, issue in enumerate(scanner.csp_issues[:100], 1):
             url = issue['url'].replace("|", "%7C")
             issues_str = ", ".join(issue['issues'][:2])
             lines.append(f"| {index} | {url} | {issues_str} |")
+        if len(scanner.csp_issues) > 100:
+            lines.append(f"... and {len(scanner.csp_issues) - 100} more (see JSON report)")
         lines += [""]
 
     if scanner.cors_issues:
@@ -198,10 +216,12 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             "| # | URL | Issues |",
             "|---|-----|-------|",
         ]
-        for index, issue in enumerate(scanner.cors_issues, 1):
+        for index, issue in enumerate(scanner.cors_issues[:100], 1):
             url = issue['url'].replace("|", "%7C")
             issues_str = ", ".join(issue['issues'][:2])
             lines.append(f"| {index} | {url} | {issues_str} |")
+        if len(scanner.cors_issues) > 100:
+            lines.append(f"... and {len(scanner.cors_issues) - 100} more (see JSON report)")
         lines += [""]
 
     if iter_report_findings(scanner):

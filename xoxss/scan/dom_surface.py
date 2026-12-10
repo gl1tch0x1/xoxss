@@ -468,7 +468,7 @@ class DomSurfaceMixin:
                             method="POST",
                             payload=filename,
                             evidence=f"Uploaded {label} file served as {served} containing the marker",
-                            confidence="high",
+                            confidence="medium",
                             confidence_rationale="Upload is rendered back with an executable content type containing the marker; direct browser execution was not confirmed in this run.",
                             context="stored/file-upload",
                             detail=f"Upload served as {served}",
@@ -557,7 +557,7 @@ class DomSurfaceMixin:
                         f"script-src allows this origin; {gadget_url} reflects the "
                         f"callback parameter as JavaScript ({ctype})"
                     ),
-                    confidence="high",
+                    confidence="medium",
                     confidence_rationale=(
                         "An allowlisted-origin endpoint returns attacker-controlled "
                         "JavaScript; any page that loads it as a script executes "
