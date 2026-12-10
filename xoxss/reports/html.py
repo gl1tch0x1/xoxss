@@ -178,6 +178,37 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "vulnerability verdicts.</p>"
         )
 
+    dom_surface = payload.get("dom_surface") or {}
+    csp_gadgets = payload.get("csp_gadgets") or []
+    if dom_surface or csp_gadgets:
+        items: List[str] = []
+        sanitizers = payload.get("sanitizers") or []
+        if sanitizers:
+            items.append(
+                "<li>Sanitizers: "
+                + html_lib.escape(", ".join(str(s) for s in sanitizers))
+                + "</li>"
+            )
+        clobber = dom_surface.get("clobber_candidates") or []
+        if clobber:
+            items.append(
+                f"<li>DOM-clobbering candidates: {html_lib.escape(str(len(clobber)))}</li>"
+            )
+        pp_candidates = dom_surface.get("pp_candidates") or []
+        if pp_candidates:
+            items.append(
+                f"<li>Prototype-pollution candidates: {html_lib.escape(str(len(pp_candidates)))}</li>"
+            )
+        for gadget in csp_gadgets[:5]:
+            if isinstance(gadget, dict):
+                items.append(
+                    "<li>CSP gadget: "
+                    + html_lib.escape(str(gadget.get("endpoint", "")))
+                    + "</li>"
+                )
+        if items:
+            content_parts.append("<h2>DOM surface</h2><ul>" + "".join(items) + "</ul>")
+
     if scanner.mutation_findings:
         rows = "".join(
             "<li><code>" + html_lib.escape(str(item.get("name", "")))

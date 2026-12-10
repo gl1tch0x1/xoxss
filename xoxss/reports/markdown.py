@@ -67,6 +67,23 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             "Planner decisions control scheduling only; they are not vulnerability verdicts.",
             "",
         ]
+    dom_surface = data.get("dom_surface") or {}
+    csp_gadgets = data.get("csp_gadgets") or []
+    if dom_surface or csp_gadgets:
+        lines += ["## DOM surface", ""]
+        sanitizers = data.get("sanitizers") or []
+        if sanitizers:
+            lines.append(f"- **Sanitizers:** {', '.join(str(s) for s in sanitizers)}")
+        clobber = dom_surface.get("clobber_candidates") or []
+        if clobber:
+            lines.append(f"- **DOM-clobbering candidates:** {len(clobber)}")
+        pp_candidates = dom_surface.get("pp_candidates") or []
+        if pp_candidates:
+            lines.append(f"- **Prototype-pollution candidates:** {len(pp_candidates)}")
+        for gadget in csp_gadgets[:5]:
+            if isinstance(gadget, dict):
+                lines.append(f"- **CSP gadget:** {gadget.get('endpoint', '')}")
+        lines.append("")
     if scanner.mutation_findings:
         lines += ["## Input transformation observations", ""]
         for item in scanner.mutation_findings[:100]:

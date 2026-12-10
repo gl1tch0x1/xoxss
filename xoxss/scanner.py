@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import shlex
 import sys
 import time
@@ -215,14 +214,6 @@ except Exception as _extended_exc:  # pragma: no cover
     analyze_javascript_cst = None  # type: ignore
 
 
-from xoxss.reports.sarif import (
-    build_sarif_document,
-)
-from xoxss.reports.collaboration import write_collaboration_report
-from xoxss.reports.compliance import write_compliance_report
-from xoxss.reports.html import write_html_report
-from xoxss.reports.json import write_json_report
-from xoxss.reports.markdown import write_markdown_report
 from xoxss.reports.summary import SummaryMixin
 from xoxss.scan.differential import (
     BaselineManager,
@@ -241,14 +232,7 @@ from xoxss.scan.mass import run_mass as run_mass
 from xoxss.scan.mass import cookies_from_text, parse_cookie_file, parse_cookies, parse_headers
 from xoxss.scan.reflection import (
     ReflectionInfo,
-    analyze_reflection,
 )
-from xoxss.detection.header_injection import (
-    build_split_values,
-    find_injected_header,
-    rank_header_candidates,
-)
-from xoxss.scan.vectors import build_path_vectors, render_path_payload
 
 try:
     from xoxss.analysis.ai import (
@@ -271,7 +255,7 @@ from xoxss.core.evidence import (
     request_to_dict,
     response_excerpt,
 )
-from xoxss.core.browser import BrowserEngine, BrowserPool, PlaywrightEngine, match_token
+from xoxss.core.browser import BrowserEngine, BrowserPool, PlaywrightEngine
 from xoxss.core.protocols import BrowserLike, BrowserPoolLike
 from xoxss.core.config import ScanConfig
 from xoxss.core.finding import (
@@ -292,21 +276,17 @@ from xoxss.core.state_machine import FindingStateMachine
 from xoxss.core.scope import (
     Scope,
     looks_like_dangerous,
-    looks_like_page,
     normalize_url,
 )
+from xoxss.core.fingerprint import fingerprint_identity as fingerprint_identity
 from xoxss.scan.injection import (
     FormField,
     InjectionPoint,
     VulnerableLib,
     WAFDetector,
     WAFReport,
-    build_form_html_poc,
-    build_poc,
     check_vulnerable_libs,
-    endpoint_accepts_query_params,
     extract_endpoints_from_text,
-    merge_query,
     replace_query_param,
 )
 from xoxss.detection.tamper import (
@@ -314,7 +294,6 @@ from xoxss.detection.tamper import (
     apply_tamper,
 )
 from xoxss.scan.payloads import (
-    FUZZ_PARAM_NAMES,
     PayloadEngine,
 )
 from xoxss.utils.console import (
@@ -322,7 +301,6 @@ from xoxss.utils.console import (
     VERSION,
     Console,
     bcolors,
-    slugify,
     truncate,
     unique_token,
 )
@@ -338,16 +316,20 @@ from xoxss.analysis.mutation_probe import (
 from xoxss.engine.crawler import CrawlerMixin
 from xoxss.scan.briefing import BriefingMixin
 from xoxss.scan.browser_verify import BrowserVerifyMixin
+from xoxss.scan.discovery import DiscoveryMixin
 from xoxss.scan.dom_surface import DomSurfaceMixin
+from xoxss.scan.header_probes import HeaderProbeMixin
 from xoxss.scan.probe import ProbeMixin
 from xoxss.scan.recon_ops import ReconMixin
+from xoxss.scan.reporting import ReportingMixin
+from xoxss.scan.reporting import build_sarif as build_sarif
+from xoxss.scan.reporting import write_sarif_report as write_sarif_report
+from xoxss.scan.stored import StoredMixin
 from xoxss.detection.dom_static import (
     DomScript,
     HAS_BS4,
-    _soup,
     extract_scripts,
     has_dom_sink,
-    parse_form,
     static_dom_candidates,
 )
 from xoxss.doctor import run_doctor as _run_doctor_impl
@@ -381,16 +363,7 @@ _DANGLING_CONTEXTS: frozenset[str] = frozenset({
 })
 
 
-def fingerprint_identity(material: str) -> str:
-    """Hash credential/header material so only a fingerprint is retained.
-
-    Module-level so probe helpers (and test doubles that do not subclass the
-    scanner) can derive a stable point key without duplicating the hashing.
-    """
-    return hashlib.sha256((material or "anonymous").encode("utf-8", "replace")).hexdigest()[:16]
-
-
-class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfaceMixin, ProbeMixin, BrowserVerifyMixin):
+class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfaceMixin, ProbeMixin, BrowserVerifyMixin, ReportingMixin, StoredMixin, DiscoveryMixin, HeaderProbeMixin):
     def __init__(
         self,
         target: str,
@@ -1141,11 +1114,20 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 if not self.outcome:
                     self.outcome = "budget_exhausted" if self.budget.exhausted else "completed"
                 self.state.extra["scan_outcome"] = self.outcome
+                try:
+                    self.state.extra["audit_head"] = self.console.audit_summary()["head"]
+                    self.state.extra["audit_events"] = self.console.audit_summary()["events"]
+                except Exception as exc:
+                    self._detector_failed("audit_finalize", exc)
                 self.state.extra["scheduler"] = self.scheduler.export_state()
                 self.state.extra["candidate_scores"] = self.candidate_scores[-500:]
                 self.state.extra["investigation_decisions"] = self.investigation_decisions[-500:]
                 self.state.extra["test_plans"] = self.test_plans[-500:]
                 self.state.extra["baselines"] = self.baselines.export_state()
+                try:
+                    self.state.extra["baseline_stats"] = self.baselines.stats()
+                except Exception as exc:
+                    self._detector_failed("baseline_stats", exc)
                 self.state.save(force=True)
             finally:
                 # Discovery and scanning can fail or be cancelled before the
@@ -1432,6 +1414,21 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             return
         self.stats.oob_hits += 1
         self.state.extra["oob_hits"] = self.stats.oob_hits
+        # Evidence classification: a DNS-only callback proves the payload was
+        # fetched/resolved, not that JavaScript executed — cap it at high.
+        # An HTTP(S) beacon carrying the marker is execution evidence.
+        protocol = str(hit.protocol or "").lower()
+        is_dns_only = protocol == "dns"
+        blind_kind = "Blind XSS (DNS callback)" if is_dns_only else "Blind XSS (callback confirmed)"
+        blind_confidence = "high" if is_dns_only else "confirmed"
+        blind_rationale = (
+            "The injected payload caused a DNS callback carrying this run's marker; "
+            "DNS resolution alone does not prove script execution, so this is capped "
+            "below confirmed. The callback context is recorded in the finding."
+            if is_dns_only
+            else "The injected payload caused a real out-of-band callback carrying this "
+            "run's marker; the callback context is recorded in the finding."
+        )
         callback_context = parse_oob_context(hit.raw)
         cookies = callback_context.get("cookies") or []
         page_url = str(callback_context.get("page_url") or "")
@@ -1463,19 +1460,18 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         for finding in self.findings:
             if finding.subkey != subkey:
                 continue
-            finding.kind = "Blind XSS (callback confirmed)"
-            finding.confidence = "confirmed"
-            finding.confidence_rationale = (
-                "The injected payload caused a real out-of-band callback carrying this "
-                "run's marker; the callback context is recorded in the finding."
-            )
+            finding.kind = blind_kind
+            finding.confidence = blind_confidence
+            finding.confidence_rationale = blind_rationale
             finding.evidence = evidence
             finding.detail = detail
             finding.payload = registration.payload or finding.payload
             finding.oob = oob_detail
             finding.sink = finding.sink or "oob-callback"
             finding.response_excerpt = finding.response_excerpt or str(hit.raw or "")[:400]
-            finding.tags = list(dict.fromkeys([*finding.tags, "oob", "confirmed"]))
+            finding.tags = list(
+                dict.fromkeys([*finding.tags, "oob", *(["confirmed"] if blind_confidence == "confirmed" else [])])
+            )
             self.state.findings = [item.to_dict() for item in self.findings]
             self.state.save(force=True)
             self.console.finding(finding)
@@ -1490,21 +1486,18 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         )
         self.add_finding(
             Finding(
-                kind="Blind XSS (callback confirmed)",
+                kind=blind_kind,
                 url=registration.url,
                 parameter=registration.parameter,
                 method=registration.method,
                 payload=registration.payload,
                 evidence=evidence,
-                confidence="confirmed",
-                confidence_rationale=(
-                    "The injected payload caused a real out-of-band callback carrying this "
-                    "run's marker; the callback context is recorded in the finding."
-                ),
+                confidence=blind_confidence,
+                confidence_rationale=blind_rationale,
                 context="blind",
                 detail=detail,
                 subkey=subkey,
-                tags=["blind", "oob", "confirmed"],
+                tags=["blind", "oob", *(["confirmed"] if blind_confidence == "confirmed" else [])],
                 poc_url=blind_poc_url,
                 poc_command=blind_poc_command,
                 source="blind",
@@ -1533,7 +1526,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 return
             for hit in await self.oob.poll_once():
                 self._confirm_oob(hit)
-            if any(finding.kind == "Blind XSS (callback confirmed)" for finding in self.findings):
+            if any(finding.kind.startswith("Blind XSS") for finding in self.findings):
                 break
 
     # -- external tool findings ---------------------------------------------------------
@@ -2641,186 +2634,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self._param_wordlist_cache = names
         return names
 
-    async def discover_points(self, url: str) -> List[InjectionPoint]:
-        points: List[InjectionPoint] = []
-        seen: Set[str] = set()
-        discovered_names: Set[str] = set()
-
-        def add(point: InjectionPoint) -> None:
-            key = point.key()
-            if key not in seen:
-                seen.add(key)
-                points.append(point)
-
-        # ----------------------------------------------------------------------
-        # Parameter Discovery Phase 1: High-priority discovered parameters
-        # ----------------------------------------------------------------------
-        # 1. URL Query String
-        for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
-            discovered_names.add(name)
-            add(
-                InjectionPoint(
-                    url=url,
-                    method="GET",
-                    param=name,
-                    value=value,
-                    source="query",
-                    param_source="discovered",
-                    page_url=url,
-                )
-            )
-
-        # 2. Browser-observed points
-        for point in self._browser_points.get(url, []):
-            discovered_names.add(point.param)
-            point.param_source = "discovered"
-            add(point)
-
-        # 3. OpenAPI request bodies (JSON/form)
-        for point in self._api_points(url):
-            discovered_names.add(point.param)
-            point.param_source = "discovered"
-            add(point)
-
-        # 4. JavaScript mined parameters
-        for name in self._mined_params.get(url, [])[:25]:
-            discovered_names.add(name)
-            add(
-                InjectionPoint(
-                    url=url,
-                    method="GET",
-                    param=name,
-                    value="",
-                    source="query",
-                    param_source="discovered",
-                    page_url=url,
-                )
-            )
-
-        # 5. Explicit parameter wordlists
-        wordlist = self._candidate_param_wordlist()
-        if wordlist:
-            limit = max(1, int(getattr(self.args, "param_wordlist_limit", 50) or 50))
-            for name in wordlist[:limit]:
-                discovered_names.add(name)
-                add(
-                    InjectionPoint(
-                        url=url,
-                        method="GET",
-                        param=name,
-                        value="",
-                        source="query",
-                        param_source="discovered",
-                        page_url=url,
-                    )
-                )
-
-        # 6. Path-segment injection
-        if getattr(self.args, "path_xss", False) and not looks_like_dangerous(url):
-            for templated, path_index in build_path_vectors(url)[:8]:
-                add(
-                    InjectionPoint(
-                        url=templated,
-                        method="GET",
-                        param="PATH",
-                        value="",
-                        source="path",
-                        param_source="discovered",
-                        path_index=path_index,
-                        page_url=url,
-                    )
-                )
-
-        response = await self.fetch_page(url, cache=True)
-        resp_text = response.text if (response and not response.error and response.text) else ""
-
-        # 7. HTML Forms and Links discovery
-        if HAS_BS4 and resp_text:
-            content_type = response.header("content-type", "").lower()
-            if not content_type or "html" in content_type:
-                soup = _soup(resp_text)
-                for index, form in enumerate(soup.find_all("form")):
-                    action, method, fields = parse_form(form, url)
-                    if not self.scope.in_scope(action):
-                        continue
-                    for name, spec in list(fields.items())[:40]:
-                        discovered_names.add(name)
-                        add(
-                            InjectionPoint(
-                                url=action,
-                                method=method.upper(),
-                                param=name,
-                                value=spec.value,
-                                source="form",
-                                param_source="discovered",
-                                form_index=index,
-                                fields=fields,
-                                page_url=url,
-                            )
-                        )
-
-                # Links carrying query strings
-                if not self.args.crawl:
-                    count = 0
-                    for tag in soup.find_all("a", href=True):
-                        href = tag.get("href")
-                        if not isinstance(href, str):
-                            continue
-                        link = urljoin(url, href)
-                        if "?" not in link or not self.scope.in_scope(link):
-                            continue
-                        if not looks_like_page(link):
-                            continue
-                        for name, value in parse_qsl(urlsplit(link).query, keep_blank_values=True):
-                            discovered_names.add(name)
-                            add(
-                                InjectionPoint(
-                                    url=link,
-                                    method="GET",
-                                    param=name,
-                                    value=value,
-                                    source="query",
-                                    param_source="discovered",
-                                    page_url=link,
-                                )
-                            )
-                        count += 1
-                        if count >= 25:
-                            break
-
-        # ----------------------------------------------------------------------
-        # Parameter Discovery Phase 2: Gated fallback fuzzing
-        # ----------------------------------------------------------------------
-        # Gate: Do NOT fuzz invented parameter names blindly.
-        # Only fuzz this list against an endpoint that shows evidence of accepting
-        # query params (URL already has a query string, or the page/JS references
-        # "?", location.search, or URLSearchParams).
-        # Parameters discovered from HTML/forms/links/JS take precedence; the fuzz
-        # list is used only as a fallback.
-        if (
-            getattr(self.args, "fuzz_params", False)
-            and not looks_like_dangerous(url)
-            and endpoint_accepts_query_params(url, resp_text)
-        ):
-            limit = max(1, int(getattr(self.args, "fuzz_param_limit", 10)))
-            fallback_candidates = [
-                name for name in FUZZ_PARAM_NAMES if name not in discovered_names
-            ]
-            for name in fallback_candidates[:limit]:
-                add(
-                    InjectionPoint(
-                        url=url,
-                        method="GET",
-                        param=name,
-                        value="",
-                        source="query",
-                        param_source="fuzzed",
-                        page_url=url,
-                    )
-                )
-
-        return points
-
     def _api_points(self, url: str) -> List[InjectionPoint]:
         """Build body injection points from discovered OpenAPI operations."""
         points: List[InjectionPoint] = []
@@ -2873,22 +2686,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         return points
 
     # -- injection --------------------------------------------------------------------
-    def build_get_url(self, point: InjectionPoint, payload: str) -> str:
-        if point.source == "path":
-            return render_path_payload(point.url, payload)
-        if point.source == "fragment":
-            base = point.url.split("#", 1)[0]
-            return f"{base}#{payload}"
-        if point.source == "query":
-            return replace_query_param(point.url, point.param, payload)
-        values = {name: spec.value for name, spec in point.fields.items()}
-        values[point.param] = payload
-        return merge_query(point.url, values)
-
-    def poc_for_point(self, point: InjectionPoint, payload: str) -> Tuple[str, str]:
-        """Reproduction proof for this point (module-level :func:`build_poc`)."""
-        return build_poc(point, payload)
-
     @staticmethod
     def evidence_from_response(
         response: Optional[HttpResponse], token: str, parameter: str = ""
@@ -3041,8 +2838,13 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         payloads = build_blind_payloads(callback, marker, "html")
         sent: List[str] = []
         # Script and attribute-breakout variants cover stored HTML and echo
-        # contexts with two requests per injection point.
-        for item in payloads[:2]:
+        # contexts with two requests per injection point, plus the CSS
+        # @import beacon (fires where JS execution is blocked).
+        selected = list(payloads[:2])
+        selected.extend(
+            item for item in payloads[2:] if "@import" in item.template
+        )
+        for item in selected:
             payload = self.transform_payload(item.template)
             result = await self.send_point(point, payload)
             self.stats.payloads += 1
@@ -3403,327 +3205,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         return True
 
     # -- response splitting / CRLF header injection -----------------------------------
-    async def test_response_splitting(self, url: str) -> None:
-        """Probe query parameters for CRLF injection into response headers.
-
-        Only parsed headers count: a payload echoed *inside* an existing header
-        value is a lead, not a split.  Redirect-like parameter names are tried
-        first because they are the ones that reach ``Location``/``Set-Cookie``.
-        """
-        if not getattr(self.args, "header_injection", True):
-            return
-        pairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
-        if not pairs:
-            return
-        originals = {}
-        for name, value in pairs:
-            originals.setdefault(name, value)
-        limit = max(1, int(getattr(self.args, "header_injection_limit", 12) or 12))
-        budget = max(
-            1, int(getattr(self.args, "header_injection_budget", 150) or 150)
-        )
-        for name in rank_header_candidates(list(originals))[:limit]:
-            if self._stop.is_set():
-                return
-            token = unique_token("h", 10)
-            for label, payload in build_split_values(token):
-                if self.stats.header_injection_probes >= budget:
-                    self.console.debug(
-                        f"Header-injection budget ({budget}) reached; "
-                        "raise --header-injection-budget to probe further"
-                    )
-                    return
-                probe_url = merge_query(url, {name: f"{originals[name]}{payload}"})
-                probe_key = fingerprint_identity(f"{url}|{name}|crlf")
-                try:
-                    response = await self.http.get(
-                        probe_url,
-                        cache=False,
-                        allow_redirects=False,
-                        test_id=self._test_id(url, name, "crlf", label),
-                        point_key=probe_key,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self.console.debug(
-                        f"CRLF probe failed for {truncate(probe_url, 100)}: {exc}"
-                    )
-                    continue
-                self.stats.header_injection_probes += 1
-                if response is None or response.error:
-                    continue
-                injected = find_injected_header(response.headers, token)
-                if not injected:
-                    continue
-                self.stats.response_splitting_hits += 1
-                self.console.warn(
-                    f"HTTP response splitting: parameter {name!r} on "
-                    f"{truncate(url, 100)} ({label} variant)"
-                )
-                self.add_finding(
-                    Finding(
-                        kind="HTTP Response Splitting (CRLF injection)",
-                        url=url,
-                        parameter=name,
-                        method="GET",
-                        payload=payload,
-                        evidence=(
-                            f"injected header {injected!r} parsed by the HTTP client "
-                            f"({label} variant)"
-                        ),
-                        confidence="high",
-                        confidence_rationale=(
-                            "The CRLF sequence was decoded and emitted into a response "
-                            "header; a second sequence allows an attacker-controlled "
-                            "response body, which is reflected XSS."
-                        ),
-                        context="header",
-                        detail="response header injection",
-                        poc_url=probe_url,
-                        poc_command=f"curl -sk '{probe_url}' -D -",
-                        source="query",
-                        param_source="discovered",
-                        **self.evidence_from_response(response, token, name),
-                    )
-                )
-                return
-
-    # -- header injection -------------------------------------------------------------
-    async def test_headers(self, url: str) -> None:
-        excluded = {
-            str(name).strip().lower()
-            for name in (getattr(self.args, "exclude_header", None) or [])
-            if str(name).strip()
-        }
-        candidates = getattr(self.args, "header_list", None) or [
-            "User-Agent",
-            "Referer",
-            "X-Forwarded-Host",
-            "X-Forwarded-For",
-            "X-Forwarded-Server",
-            "X-Real-IP",
-            "X-Client-IP",
-            "True-Client-IP",
-            "CF-Connecting-IP",
-            "Forwarded",
-            "X-Original-URL",
-            "X-Rewrite-URL",
-            "X-Forwarded-Uri",
-            "X-Request-URI",
-            "X-Original-URI",
-            "Origin",
-        ]
-        headers = [
-            header
-            for header in dict.fromkeys(candidates)
-            if header.lower() not in excluded and header.lower() != "cookie"
-        ]
-        for offset in range(0, len(headers), 10):
-            if self._stop.is_set():
-                return
-            group = headers[offset:offset + 10]
-            # Identify reflective headers with one harmless, unique marker per
-            # candidate. Only headers whose marker comes back need the more
-            # expensive executable-payload request.
-            markers = {header: unique_token() for header in group}
-            probe_headers: Dict[str, str] = {}
-            for header, marker in markers.items():
-                normalized = header.lower()
-                if normalized == "origin":
-                    value = f"https://{marker}.xoxss.invalid"
-                elif normalized == "referer":
-                    value = f"https://xoxss.invalid/{marker}"
-                elif normalized in ("host", "x-forwarded-host"):
-                    value = f"{marker}.xoxss.invalid"
-                else:
-                    value = marker
-                probe_headers[header] = value
-            try:
-                response = await self.http.get(
-                    url,
-                    headers=probe_headers,
-                    test_id=self._test_id(url, "", "header_reflection"),
-                    point_key=self._fingerprint_identity(f"{url}|header|reflection"),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._detector_failed("header_probe", exc, url=url)
-                continue
-            if response.error or not response.text:
-                continue
-            reflected_headers = [
-                header for header, marker in markers.items() if marker in response.text
-            ]
-            self.console.debug(
-                f"Header marker probe: {len(reflected_headers)}/{len(markers)} candidate header(s) reflected"
-            )
-            for header in reflected_headers:
-                if self._stop.is_set():
-                    return
-                token = unique_token()
-                payload = self.transform_payload(
-                    self.payloads.render("<script>{m}</script>", token)
-                )
-                try:
-                    response = await self.http.get(
-                        url,
-                        headers={header: payload},
-                        test_id=self._test_id(url, header, "header_validation"),
-                        point_key=self._fingerprint_identity(f"{url}|{header}|header"),
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self._detector_failed(
-                        "header_probe", exc, stage="validation", url=url
-                    )
-                    continue
-                if response.error or not response.text:
-                    continue
-                # Gate 1: Reject HTTP error status codes (4xx, 5xx)
-                if response.status and response.status >= 400:
-                    continue
-                # Gate 2: Reject non-HTML content types (JSON, plain text, XML)
-                content_type = response.header("content-type", "").lower()
-                if not content_type.startswith(("text/html", "application/xhtml+xml")):
-                    continue
-                info = analyze_reflection(
-                    response.text, token, payload, content_type
-                )
-                if not info.reflected or not info.executable:
-                    if info.reflected and not info.executable:
-                        self.console.debug(
-                            f"Header {header} reflected but not executable; suppression: "
-                            "no finding without executable context"
-                        )
-                    continue
-                poc_url, poc_command = self.poc_for_point(
-                    InjectionPoint(url=url, method="GET", param=header, source="header"), payload
-                )
-                self.add_finding(
-                    Finding(
-                        kind="Header XSS (reflection)",
-                        url=url,
-                        parameter=header,
-                        method="GET",
-                        payload=payload,
-                        evidence=f"injected header reflected unescaped and executable ({info.detail})",
-                        confidence="low",
-                        confidence_rationale=(
-                            "Header reflection observed in HTML response; custom headers are restricted "
-                            "by browser CORS and execution cannot be verified without a proxy."
-                        ),
-                        context=info.context,
-                        detail="Header reflections cannot be browser-verified without a proxy",
-                        poc_url=poc_url,
-                        poc_command=poc_command,
-                        source="header",
-                        **self.evidence_from_response(response, token, header),
-                    )
-                )
-
-        await self._test_cookie_header(url, excluded)
-
-    async def _test_cookie_header(self, url: str, excluded: Optional[Set[str]] = None) -> None:
-        """Inject into existing session cookies through the ``Cookie`` header.
-
-        The whole cookie jar is preserved and only one value is replaced, so the
-        proof runs against the same authenticated session instead of a stripped
-        request.
-        """
-        excluded = excluded or set()
-        if "cookie" in excluded:
-            return
-        jar = dict(getattr(self, "_cookies", {}) or {})
-        if not jar:
-            return
-        limit = max(1, int(getattr(self.args, "cookie_test_limit", 10) or 10))
-        for name in list(jar)[:limit]:
-            if self._stop.is_set():
-                return
-            marker = unique_token("c", 9)
-            probe_jar = dict(jar)
-            probe_jar[name] = marker
-            cookie_header = "; ".join(f"{key}={value}" for key, value in probe_jar.items())
-            try:
-                response = await self.http.get(
-                    url,
-                    headers={"Cookie": cookie_header},
-                    test_id=self._test_id(url, name, "cookie_reflection"),
-                    point_key=self._fingerprint_identity(f"{url}|{name}|cookie"),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._detector_failed("cookie_probe", exc, url=url)
-                continue
-            if response.error or not response.text or marker not in response.text:
-                continue
-
-            token = unique_token()
-            payload = self.transform_payload(
-                self.payloads.render("<script>{m}</script>", token)
-            )
-            probe_jar[name] = payload
-            cookie_header = "; ".join(f"{key}={value}" for key, value in probe_jar.items())
-            try:
-                response = await self.http.get(
-                    url,
-                    headers={"Cookie": cookie_header},
-                    test_id=self._test_id(url, name, "cookie_validation"),
-                    point_key=self._fingerprint_identity(f"{url}|{name}|cookie"),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._detector_failed(
-                    "cookie_probe", exc, stage="validation", url=url
-                )
-                continue
-            if response.error or not response.text:
-                continue
-            # Gate 1: Reject HTTP error status codes (4xx, 5xx)
-            if response.status and response.status >= 400:
-                continue
-            # Gate 2: Reject non-HTML content types (JSON, plain text, XML)
-            content_type = response.header("content-type", "").lower()
-            if not content_type.startswith(("text/html", "application/xhtml+xml")):
-                continue
-            info = analyze_reflection(
-                response.text, token, payload, content_type
-            )
-            if not info.reflected or not info.executable:
-                continue
-            point = InjectionPoint(url=url, method="GET", param=name, source="cookie")
-            poc_url, poc_command = self.poc_for_point(point, payload)
-            self.add_finding(
-                Finding(
-                    kind="Cookie XSS (reflection)",
-                    url=url,
-                    parameter=name,
-                    method="GET",
-                    payload=payload,
-                    evidence=(
-                        "injected cookie reflected unescaped and executable "
-                        f"({info.detail})"
-                    ),
-                    confidence="low",
-                    confidence_rationale=(
-                        "Cookie reflection observed in HTML response; browser execution "
-                        "cannot be verified without a proxy."
-                    ),
-                    context=info.context,
-                    detail="Cookie reflections cannot be browser-verified without a proxy",
-                    poc_url=poc_url,
-                    poc_command=poc_command,
-                    source="cookie",
-                    **self.evidence_from_response(response, token, name),
-                )
-            )
-
-    # -- DOM XSS ----------------------------------------------------------------------
     async def _probe_websocket_frames(self, page_url: str, scripts: Sequence[DomScript]) -> None:
         """Actively inject marker frames into WebSocket endpoints found in page JS."""
         from xoxss.analysis.websocket import (
@@ -4865,351 +4346,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             )
     
     # -- stored XSS -------------------------------------------------------------------
-    async def _test_stored_candidate(
-        self,
-        point: InjectionPoint,
-        payload: str,
-        payload_token: str,
-        result: HttpResponse,
-        payload_info: ReflectionInfo,
-        point_context: str = "",
-    ) -> bool:
-        """Persist one payload and verify it executes on a re-rendered page.
-
-        Adds the finding (confirmed when execution is observed, an opt-in low
-        lead otherwise) and returns ``True`` when the caller should stop
-        testing this point.  A persisted-but-inert payload returns ``False``
-        so the normal reflection loop continues.
-        """
-        # A failed persistence check must not poison later payloads on the same
-        # point: the first candidate can be filtered while a later one is stored
-        # and executed.  Retry a bounded number of times per point.
-        self._stored_attempts[point.key()] = self._stored_attempts.get(point.key(), 0) + 1
-        stored_page = await self.check_stored(point, payload_token, payload)
-        if not stored_page:
-            return False
-
-        _, stored_poc_command = self.poc_for_point(point, payload)
-        stored_response = getattr(self, "_stored_hit_response", None)
-        stored_info = getattr(self, "_stored_hit_info", None)
-        evidence_fields = self.evidence_from_response(result, payload_token, point.param)
-        if stored_response is not None:
-            evidence_fields["response_status"] = int(stored_response.status or 0)
-            evidence_fields["response_excerpt"] = response_excerpt(
-                stored_response.text, payload_token
-            )
-
-        # Optional cross-session check: re-fetch the stored page with a second
-        # identity's Cookie header.  A payload that still renders executable
-        # under a different session is a stronger stored-XSS claim; a miss is
-        # inconclusive (the page may simply require authentication).
-        stored_cross_session: Optional[bool] = None
-        alt_cookies = str(getattr(self.args, "stored_alt_session", "") or "").strip()
-        if alt_cookies and stored_page:
-            try:
-                alt = await self.http.get(
-                    stored_page,
-                    headers={"Cookie": alt_cookies},
-                    cache=False,
-                )
-                if (
-                    not alt.error
-                    and alt.text
-                    and not (alt.status and alt.status >= 400)
-                    and (payload_token in alt.text or payload in alt.text)
-                ):
-                    alt_info = analyze_reflection(
-                        alt.text,
-                        payload_token,
-                        payload,
-                        alt.header("content-type", ""),
-                    )
-                    stored_cross_session = bool(
-                        alt_info.reflected and alt_info.executable
-                    )
-                else:
-                    stored_cross_session = False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._detector_failed("stored_alt_session", exc, url=stored_page)
-                stored_cross_session = None
-
-        # Execution verification in browser for stored XSS: never report as
-        # high/confirmed without verifying execution in a browser.
-        stored_executed = False
-        stored_screenshot = ""
-        stored_stable = bool(getattr(self, "_stored_hit_stable", False))
-        stability_note = (
-            "reflection stable across two independent fetches"
-            if stored_stable
-            else "reflection observed on a single fetch (stability unconfirmed)"
-        )
-        if stored_cross_session is True:
-            session_note = "renders under a second session (cross-session stored XSS)"
-        elif stored_cross_session is False:
-            session_note = "did not render under the alternate session (inconclusive)"
-        else:
-            session_note = "alternate-session check not performed"
-        stored_evidence = (
-            f"payload persisted and re-rendered on {stored_page} "
-            f"({stability_note}; {session_note})"
-        )
-        stored_dialog_text = ""
-
-        if self.pool is not None and self.pool.engines and self.args.confirm != "http":
-            try:
-                async with self.pool.borrow() as browser:
-                    self.stats.browser_checks += 1
-                    await browser.navigate(stored_page)
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline:
-                        browser_data = await browser.collect()
-                        raw_dialogs = [
-                            str(d)
-                            for d in (
-                                browser_data.get("dialogs", [])
-                                + browser_data.get("alerts", [])
-                            )
-                            if d is not None
-                        ]
-                        for dialog in raw_dialogs:
-                            if payload_token in dialog:
-                                stored_dialog_text = dialog
-                                break
-                        hit = match_token(browser_data, payload_token)
-                        if (hit and hit.get("executed") == "yes") or stored_dialog_text:
-                            stored_executed = True
-                            stored_evidence = (
-                                hit.get("evidence", "")
-                                if hit
-                                else f"dialog: {stored_dialog_text}"
-                            )
-                            break
-                        await asyncio.sleep(0.25)
-
-                    if stored_executed:
-                        target_path = self.screenshot_dir / f"stored-{payload_token}.png"
-                        stored_screenshot = await browser.screenshot(str(target_path))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._detector_failed(
-                    "stored_browser", exc, stage="browser validation", url=stored_page
-                )
-
-        if stored_executed:
-            self.add_finding(
-                Finding(
-                    kind="Stored XSS (confirmed)",
-                    url=stored_page,
-                    parameter=point.param,
-                    method="POST",
-                    payload=payload,
-                    evidence=stored_evidence,
-                    confidence="confirmed",
-                    confidence_rationale=(
-                        "Persistence verified and JavaScript execution confirmed in browser: "
-                        "marker dialog/sink observed."
-                        + (
-                            " Payload also rendered executable under a second session."
-                            if stored_cross_session is True
-                            else ""
-                        )
-                    ),
-                    context=point_context
-                    or (stored_info.context if stored_info else payload_info.context),
-                    detail="Persistence and execution confirmed in headless browser",
-                    screenshot=stored_screenshot,
-                    poc_url=stored_page,
-                    poc_command=stored_poc_command,
-                    poc_html=build_form_html_poc(point, payload),
-                    char_matrix=dict(point.extra.get("char_matrix") or {}),
-                    source="stored",
-                    **evidence_fields,
-                )
-            )
-            self._stored_checked.add(point.key())
-            return True
-        persistence_is_executable = bool(
-            stored_info is not None and stored_info.executable
-        )
-        if persistence_is_executable and stored_stable:
-            # The payload survived two independent fetches in an executable
-            # HTML context.  That is durable stored input, even when this
-            # browser run did not observe the handler fire (for example a
-            # CSP-blocked inline script).  Report it as stored evidence, never
-            # as "Reflected XSS".
-            self.add_finding(
-                Finding(
-                    kind="Stored XSS (persistence verified)",
-                    url=stored_page,
-                    parameter=point.param,
-                    method="POST",
-                    payload=payload,
-                    evidence=(
-                        f"payload persisted in executable context on {stored_page} "
-                        f"({stability_note}; {session_note}); execution not observed "
-                        "in this browser session"
-                    ),
-                    confidence="medium",
-                    confidence_rationale=(
-                        "Persistence verified over HTTP in executable HTML context "
-                        f"({stability_note}), but browser execution was not observed. "
-                        "Treat as stored-XSS evidence and confirm manually."
-                    ),
-                    context=point_context
-                    or (stored_info.context if stored_info else payload_info.context),
-                    detail=(
-                        "Persistence verified over HTTP; execution not confirmed in "
-                        "browser. Reported as stored evidence, not reflected XSS."
-                    ),
-                    poc_url=stored_page,
-                    poc_command=stored_poc_command,
-                    poc_html=build_form_html_poc(point, payload),
-                    char_matrix=dict(point.extra.get("char_matrix") or {}),
-                    source="stored",
-                    **evidence_fields,
-                )
-            )
-            self._stored_checked.add(point.key())
-            return True
-
-        if getattr(self.args, "report_reflections", False):
-            # Surface only as a low-confidence lead when explicitly requested.
-            self.add_finding(
-                Finding(
-                    kind="Stored XSS (unconfirmed persistence)",
-                    url=stored_page,
-                    parameter=point.param,
-                    method="POST",
-                    payload=payload,
-                    evidence=(
-                        f"payload persisted in executable context on {stored_page} "
-                        "(execution not observed)"
-                    ),
-                    confidence="low",
-                    confidence_rationale=(
-                        "Persistence verified over HTTP in executable HTML context "
-                        f"({stability_note}), but browser execution was not observed."
-                    ),
-                    context=point_context
-                    or (stored_info.context if stored_info else payload_info.context),
-                    detail="Persistence verified over HTTP; execution not confirmed in browser",
-                    poc_url=stored_page,
-                    poc_command=stored_poc_command,
-                    poc_html=build_form_html_poc(point, payload),
-                    char_matrix=dict(point.extra.get("char_matrix") or {}),
-                    source="stored",
-                    **evidence_fields,
-                )
-            )
-            return True
-
-        self.console.debug(
-            f"Stored candidate persisted on {stored_page} but execution was not "
-            "observed in browser; dropped false positive."
-        )
-        return False
-
-    async def check_stored(self, point: InjectionPoint, token: str, payload: str) -> Optional[str]:
-        if not self.args.stored:
-            return None
-        self._stored_hit_response = None
-        self._stored_hit_info = None
-        self._stored_hit_stable = False
-        candidates: List[str] = []
-        if point.page_url:
-            candidates.append(point.page_url)
-            # Cross-surface render variants of the primary page: payloads
-            # frequently render inertly on the main view but execute on a
-            # print/export rendering of the same stored object.
-            _parts = urlsplit(point.page_url)
-            if _parts.scheme in ("http", "https"):
-                _sep = "&" if _parts.query else "?"
-                candidates.append(f"{point.page_url}{_sep}print=1")
-                if not _parts.path.rstrip("/").endswith("/print"):
-                    candidates.append(
-                        urlunsplit(
-                            (
-                                _parts.scheme,
-                                _parts.netloc,
-                                _parts.path.rstrip("/") + "/print",
-                                _parts.query,
-                                "",
-                            )
-                        )
-                    )
-        candidates.extend(self.state.extra.get("discovered", [])[: self.args.stored_pages])
-        candidates.extend(sorted(self.state.scanned)[: self.args.stored_pages])
-        seen: Set[str] = set()
-        for page in candidates[: self.args.stored_pages]:
-            normalized = normalize_url(page)
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-            # A candidate URL that already carries the token/payload would
-            # reflect it trivially — that is request reflection, not
-            # server-side persistence.
-            if token in page or payload in page:
-                continue
-            response = await self.http.get(
-                page,
-                cache=False,
-                test_id=self._test_id(page, point.param, "stored"),
-                point_key=self._candidate_id_for_point(point),
-            )
-            if response.error or not response.text:
-                continue
-            # Gate 1: Drop error responses (4xx, 5xx) that merely reflect parameters
-            if response.status and response.status >= 400:
-                continue
-            # Gate 2: Drop non-HTML responses (JSON, plain text, XML)
-            content_type = response.header("content-type", "").lower()
-            if not content_type.startswith(("text/html", "application/xhtml+xml")):
-                continue
-            # Gate 3: Verify reflection and executability (escaped or dead-zone reflections are rejected)
-            if token in response.text or payload in response.text:
-                stored_info = analyze_reflection(response.text, token, payload, content_type)
-                if not stored_info.reflected or not stored_info.executable:
-                    continue
-                # Stability re-check: fetch the page once more and require the
-                # same executable reflection.  A payload that only appears on
-                # one fetch is more likely a transient/cache artifact than
-                # durable server-side storage.
-                stable = False
-                try:
-                    confirm = await self.http.get(
-                        page,
-                        cache=False,
-                        test_id=self._test_id(page, point.param, "stored_confirm"),
-                        point_key=self._candidate_id_for_point(point),
-                        confirmation=True,
-                    )
-                    if (
-                        not confirm.error
-                        and confirm.text
-                        and not (confirm.status and confirm.status >= 400)
-                        and (token in confirm.text or payload in confirm.text)
-                    ):
-                        confirm_info = analyze_reflection(
-                            confirm.text, token, payload,
-                            confirm.header("content-type", ""),
-                        )
-                        stable = bool(
-                            confirm_info.reflected and confirm_info.executable
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    stable = False
-                self._stored_hit_response = response
-                self._stored_hit_info = stored_info
-                self._stored_hit_stable = stable
-                return page
-        return None
-
-    # -- summary ----------------------------------------------------------------------
     def _detector_failed(
         self,
         detector: str,
@@ -5223,70 +4359,6 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.console.debug(f"{detector} {stage or 'analysis'} failed: {failure.error}")
 
     # -- reports ----------------------------------------------------------------------
-    @property
-    def report_findings(self) -> List[Finding]:
-        """Findings visible in reports after the optional confidence floor.
-
-        ``--min-confidence`` filters report output only — collection, dedupe,
-        stats and ``--fail-on`` exit behavior still see every finding.
-        """
-        floor_name = str(getattr(self.args, "min_confidence", "") or "").strip().lower()
-        if floor_name in ("", "any", "low"):
-            return self.findings
-        floor = CONFIDENCE_RANK.get(floor_name, 0)
-        return [
-            finding
-            for finding in self.findings
-            if CONFIDENCE_RANK.get(str(finding.confidence or "low").lower(), 0) >= floor
-        ]
-
-    def write_reports(self) -> None:
-        formats = [item.strip().lower() for item in str(self.args.report).split(",") if item.strip()]
-        if "none" in formats or not formats:
-            return
-        if "all" in formats:
-            formats = ["json", "md", "html", "sarif", "compliance", "collab"]
-        report_dir = Path(self.args.report_dir)
-        try:
-            report_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self.console.warn(f"Cannot create report directory {report_dir}: {exc}")
-            return
-
-        host = slugify(urlsplit(self.target).hostname or "target")
-        tag = hashlib.sha1(self.target.encode("utf-8", "replace")).hexdigest()[:6]
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        written: List[str] = []
-        for fmt in formats:
-            if fmt not in ("json", "md", "html", "sarif", "compliance", "collab"):
-                continue
-            suffix = {"compliance": "compliance.json", "collab": "collab.json"}.get(fmt, fmt)
-            path = report_dir / f"xoxss-{host}-{tag}-{stamp}.{suffix}"
-            try:
-                if fmt == "json":
-                    write_json_report(path, self)
-                elif fmt == "md":
-                    write_markdown_report(path, self)
-                elif fmt == "sarif":
-                    write_sarif_report(path, self)
-                elif fmt == "compliance":
-                    write_compliance_report(path, self)
-                elif fmt == "collab":
-                    write_collaboration_report(path, self)
-                else:
-                    write_html_report(path, self)
-                written.append(str(path))
-                latest = report_dir / f"xoxss-{host}-{tag}-latest.{suffix}"
-                try:
-                    shutil.copyfile(path, latest)
-                except OSError:
-                    pass
-            except Exception as exc:
-                self.console.warn(f"Failed to write {fmt} report: {exc}")
-
-        if written:
-            self.console.info("Reports: " + ", ".join(written), important=False)
-
 # --------------------------------------------------------------------------------------
 # Reports
 # --------------------------------------------------------------------------------------
@@ -5298,27 +4370,6 @@ def payload_for_kind(kind: str) -> str:
     return "/* XOX$$ JavaScript marker */"
 
 
-def build_sarif(scanner: XSSScanner) -> Dict[str, Any]:
-    """Thin adapter over :func:`xoxss.reports.sarif.build_sarif_document`."""
-    return build_sarif_document(
-        scanner.report_findings,
-        target=scanner.target,
-        waf_names=scanner.waf.names,
-        duration_seconds=scanner.stats.elapsed,
-        endpoint_count=len(scanner.endpoints),
-        truncated_responses=getattr(scanner.stats, "truncated_responses", 0),
-        blind_markers=scanner.blind_markers,
-        tool_name=APP_NAME,
-        tool_version=VERSION,
-    )
-
-
-def write_sarif_report(path: Path, scanner: XSSScanner) -> None:
-    path.write_text(json.dumps(build_sarif(scanner), indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-
-# --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
 

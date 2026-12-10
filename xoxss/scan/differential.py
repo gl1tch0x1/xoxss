@@ -134,6 +134,19 @@ class BaselineManager:
 
     def __init__(self):
         self._records: Dict[str, BaselineRecord] = {}
+        # Telemetry for the --baseline-max-age default decision: hit/miss/
+        # expiry/invalidation rates over real scans (see roadmap P6 note).
+        self._stats: Dict[str, int] = {
+            "captures": 0,
+            "hits": 0,
+            "misses": 0,
+            "expired": 0,
+            "invalidated": 0,
+            "restored": 0,
+        }
+
+    def stats(self) -> Dict[str, int]:
+        return dict(self._stats)
 
     @staticmethod
     def make_key(*, method: str, url: str, parameter: str = "", auth_profile: str = "", session_fingerprint: str = "", body_shape: str = "", content_type: str = "", header_fingerprint: str = "") -> str:
@@ -144,37 +157,50 @@ class BaselineManager:
     def get(self, key: str, *, max_age_seconds: float = 0.0) -> Optional[BaselineRecord]:
         rec = self._records.get(key)
         if rec is None or not rec.valid:
+            self._stats["misses"] += 1
             return None
         if max_age_seconds and rec.captured_monotonic:
             if time.monotonic() - rec.captured_monotonic > max_age_seconds:
                 rec.valid = False
                 rec.invalid_reason = "baseline_expired"
+                self._stats["expired"] += 1
+                self._stats["misses"] += 1
                 return None
+        self._stats["hits"] += 1
         return rec
 
     def store(self, record: BaselineRecord) -> None:
         if not record.captured_monotonic:
             record.captured_monotonic = time.monotonic()
         self._records[record.key] = record
+        self._stats["captures"] += 1
 
     def invalidate(self, key: str, reason: str) -> None:
         rec = self._records.get(key)
         if rec:
+            if rec.valid:
+                self._stats["invalidated"] += 1
             rec.valid = False
             rec.invalid_reason = reason
 
     def invalidate_auth(self, auth_profile: str = "", session_fingerprint: str = "") -> None:
         for rec in self._records.values():
             if auth_profile and rec.auth_profile and rec.auth_profile != auth_profile:
+                if rec.valid:
+                    self._stats["invalidated"] += 1
                 rec.valid = False
                 rec.invalid_reason = "auth_changed"
             if session_fingerprint and rec.session_fingerprint and rec.session_fingerprint != session_fingerprint:
+                if rec.valid:
+                    self._stats["invalidated"] += 1
                 rec.valid = False
                 rec.invalid_reason = "session_changed"
 
     def invalidate_header(self, header_fingerprint: str = "") -> None:
         for rec in self._records.values():
             if header_fingerprint and rec.header_fingerprint and rec.header_fingerprint != header_fingerprint:
+                if rec.valid:
+                    self._stats["invalidated"] += 1
                 rec.valid = False
                 rec.invalid_reason = "header_changed"
 
@@ -190,6 +216,7 @@ class BaselineManager:
                 continue
             self._records[rec.key] = rec
             restored += 1
+        self._stats["restored"] += restored
         return restored
 
 

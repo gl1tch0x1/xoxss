@@ -298,18 +298,20 @@ class CrawlerMixin:
         self.console.debug(f"Endpoint [{source}]: {truncate(normalized, 130)}")
 
     async def _crawl_page(self, url: str, depth: int) -> List[str]:
-        # Imported lazily: these helpers live in the scanner module, which mixes
-        # this class in and would otherwise create an import cycle.
-        from xoxss.scanner import (
-            HAS_BS4,
-            HAS_RECON,
-            _soup,
-            check_vulnerable_libs,
-            extract_attr_urls,
-            extract_endpoints_from_text,
-            extract_html_parameters,
-            extract_scripts,
-        )
+        # Imported from the owning modules directly (the scanner re-exports
+        # several of these names, but depending on that namespace broke when
+        # F401 cleanup dropped the scanner's own unused imports).
+        from xoxss.detection.dom_static import HAS_BS4, _soup, extract_scripts
+        from xoxss.recon.jsintel import extract_attr_urls, extract_html_parameters
+        from xoxss.scan.injection import check_vulnerable_libs, extract_endpoints_from_text
+
+        try:
+            from xoxss.recon.jsintel import JSIntel  # noqa: F401
+            from xoxss.recon.passive import PassiveURLCollector  # noqa: F401
+
+            _has_recon = True
+        except Exception:
+            _has_recon = False
 
         response = await self.fetch_page(url, cache=True)
         if response.error or not response.text:
@@ -325,9 +327,9 @@ class CrawlerMixin:
         if is_html and HAS_BS4:
             soup = _soup(text)
             links.extend(self._links_from_soup(soup, url))
-            if HAS_RECON and extract_attr_urls is not None:
+            if _has_recon and extract_attr_urls is not None:
                 links.extend(extract_attr_urls(text, url))
-            if HAS_RECON and extract_html_parameters is not None:
+            if _has_recon and extract_html_parameters is not None:
                 discovered = self._mined_params.setdefault(url, [])
                 for name in extract_html_parameters(text):
                     if name not in discovered:

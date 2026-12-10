@@ -169,7 +169,47 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
             "scheduler": _safe_scheduler_stats(scanner),
             "test_plans": list(getattr(scanner, "test_plans", []) or [])[-500:],
         },
+        "audit": _audit_summary(scanner),
+        "dom_surface": (scanner.state.extra.get("dom_surface") or {}),
+        "sanitizers": list(scanner.state.extra.get("dom_surface_sanitizers") or []),
+        "csp_gadgets": list(scanner.state.extra.get("csp_gadgets") or []),
+        "baselines": {"stats": _baseline_stats(scanner)},
     }
+
+
+def _audit_summary(scanner: XSSScanner) -> Dict[str, Any]:
+    """Hash-chain head/count for the JSONL event stream, when available."""
+    console = getattr(scanner, "console", None)
+    summary = getattr(console, "audit_summary", None)
+    if callable(summary):
+        try:
+            result = summary()
+            if isinstance(result, dict):
+                return result
+        except Exception:
+            pass
+    state = getattr(scanner, "state", None)
+    extra = getattr(state, "extra", {}) or {}
+    return {
+        "events": int(extra.get("audit_events") or 0),
+        "head": str(extra.get("audit_head") or ""),
+    }
+
+
+def _baseline_stats(scanner: XSSScanner) -> Dict[str, Any]:
+    baselines = getattr(scanner, "baselines", None)
+    stats = getattr(baselines, "stats", None)
+    if callable(stats):
+        try:
+            result = stats()
+            if isinstance(result, dict):
+                return result
+        except Exception:
+            pass
+    state = getattr(scanner, "state", None)
+    extra = getattr(state, "extra", {}) or {}
+    stored = extra.get("baseline_stats")
+    return stored if isinstance(stored, dict) else {}
 
 
 def _safe_scheduler_stats(scanner: XSSScanner) -> Dict[str, Any]:

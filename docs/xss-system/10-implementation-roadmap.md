@@ -321,3 +321,27 @@ A module is **done** only when:
 - No cloud dependency for core scanning.
 
 These add complexity without improving confirmed findings per authorized request.
+
+---
+
+## 9. Status update (2026-12-10)
+
+Stages 3.1–3.3.4 plus the DOM-surface/P1 follow-ups landed the substance of
+P1–P7; the per-phase "Designed" statuses above are superseded by this table.
+
+| Phase | Status | Notes |
+| --- | --- | --- |
+| P0 Baseline | **Done, with two recorded deviations** | Doctor launch-probes browsers (incl. missing Playwright binary warning). `requires-python = ">=3.9"` verified against the CI matrix (3.9–3.14). `--rate-limit` default intentionally remains `0` (unlimited): finite-by-default was rejected as behavior-breaking for existing automation; budgets are opt-in via `--max-*` flags. Run manifest is realized as checkpoint state + report blocks (planner/audit/baseline stats), not a separate `run_manifest.json`. |
+| P1 Policy/budget/audit | **Done** | `BudgetLedger` charged per wire exchange (redirects + retries), hash-chained audit events with a finalized head (`audit_head`/`audit_events` in state and JSON reports). AuthorizationContext not added — scope/credential-origin pinning covers the safety property. |
+| P2 Evidence model | **Done** | Finding evidence fields, state machine, marker registry, evidence store; confirmed requires level ≥ 3 everywhere. |
+| P3 Browser hardening | **Mostly done** | Launch probes + capability reporting done. The literal "2/2 clean-context executions" gate was **not** adopted: confirmation instead requires the execution oracle *and* dialog/sink match in one run (two independent signals), avoiding doubling browser cost. Crash recycle implemented; repeated-failure `BrowserUnavailable` semantics live in pool replacement + diagnostics. |
+| P4 Pipeline gating | **Done** | Differential observations/baselines, canary-before-payload, browser-only-after-e2+ rules, per-point caps. |
+| P5 Optimization/dedupe | **Done** | Planner = prioritizer + scheduler; root-cause dedupe; confirmation reserve; profiles quick/balanced/deep (no separate low-noise preset — budget flags compose the same effect). |
+| P6 Blind/stored/OOB | **Done** | Callback classification (DNS-only capped at `high`, HTTP beacon `confirmed`), registration expiry (24 h TTL), stored-viewer workflow incl. print/export render variants, loopback generic-callback benchmark case. |
+| P7 Reporting/replay | **Done** | Evidence bundle writer, SARIF fingerprint stability test, replay distinguishes auth expiry (401/403 → `auth_expired`) from non-reproduction, redaction covered by existing report tests. |
+| P8 Scale | **Trigger-based, mostly deferred** | Redis cache done. SQLite state, signed audit final hash (lightweight head landed instead), plugin registry, auth-refresh hooks, distributed workers: not triggered by measured bottlenecks; revisit only on evidence. |
+
+Post-roadmap additions beyond this plan: planner-authoritative scheduling
+(Stage 3.3.4), DOM surface inventory + postMessage/clipboard/clobbering/
+CSP-gadget dynamic stages, mXSS payload families, file-upload stage,
+sanitizer fingerprinting, and per-wire budget accounting.

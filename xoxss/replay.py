@@ -317,12 +317,14 @@ async def run_replay(args: argparse.Namespace, console: Console) -> int:
         )
 
     confirmed = browser_executed or executable
+    auth_expired = response.status in (401, 403)
     status = {
         "finding_id": item.get("finding_id", ""),
         "kind": item.get("kind", ""),
         "report": str(report_path),
         "request": {"method": method, "url": url},
         "response_status": response.status or 0,
+        "auth_expired": auth_expired,
         "reflected": reflected,
         "executable": executable,
         "browser_attempted": browser_attempted,
@@ -333,6 +335,11 @@ async def run_replay(args: argparse.Namespace, console: Console) -> int:
         "confidence": "confirmed" if browser_executed else ("high" if executable else "low"),
     }
     console.event("replay_result", **status)
+    if auth_expired and not confirmed:
+        console.warn(
+            "Replay returned HTTP 401/403: supplied credentials may have expired; "
+            "auth failure is distinguished from a fixed vulnerability"
+        )
     console.raw("")
     console.raw(json.dumps(status, indent=2, ensure_ascii=False))
     console.raw("")

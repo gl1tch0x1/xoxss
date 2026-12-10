@@ -63,6 +63,7 @@ class SummaryMixin:
         self._print_issue_sections()
         self._print_dom_clobber_section()
         self._print_postmessage_section()
+        self._print_dom_surface_section()
         self._print_websocket_section()
         self._print_file_upload_section()
         self._print_graphql_section()
@@ -326,6 +327,33 @@ class SummaryMixin:
             console.raw(
                 f"  {item['sink']} ({validated}) - {truncate(item['url'], 110)}"
             )
+
+    def _print_dom_surface_section(self) -> None:
+        extra = getattr(getattr(self, "state", None), "extra", {}) or {}
+        surface = extra.get("dom_surface") or {}
+        sanitizers = extra.get("dom_surface_sanitizers") or []
+        gadgets = extra.get("csp_gadgets") or []
+        if not surface and not sanitizers and not gadgets:
+            return
+        console = self.console
+        console.raw("")
+        console.raw(f"{bcolors.BOLD}DOM surface{bcolors.ENDC}")
+        if sanitizers:
+            console.raw(f"  sanitizers: {', '.join(str(s) for s in sanitizers)}")
+        clobber = surface.get("clobber_candidates") or []
+        if clobber:
+            console.raw(f"  clobbering candidates: {len(clobber)}")
+            for item in clobber[:3]:
+                console.raw(
+                    f"    window.{item.get('global')}.{item.get('property')} ({truncate(str(item.get('url', '')), 90)})"
+                )
+        pp = surface.get("pp_candidates") or []
+        if pp:
+            console.raw(f"  prototype-pollution candidates: {len(pp)}")
+        if gadgets:
+            console.raw(f"  CSP gadgets: {len(gadgets)}")
+            for item in gadgets[:3]:
+                console.raw(f"    {truncate(str(item.get('endpoint', '')), 110)}")
 
     def _print_websocket_section(self) -> None:
         if not self.websocket_findings:

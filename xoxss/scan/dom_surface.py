@@ -68,6 +68,10 @@ class DomSurfaceMixin:
             return
         try:
             self.state.extra["dom_surface"] = surface.to_dict()
+            if surface.sanitizers:
+                names = sorted({str(item.get("name") or "") for item in surface.sanitizers if item.get("name")})
+                if names:
+                    self.state.extra["dom_surface_sanitizers"] = names
         except Exception as exc:
             self._detector_failed("dom_inventory", exc, stage="persist", url=url)
         if (

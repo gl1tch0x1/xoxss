@@ -94,9 +94,20 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
 - Execution markers instead of blocking dialogs. Payloads write a random token to
   `window.__xoxss_hits`; `alert`, `confirm` and `prompt` are intercepted and recorded.
 - Runtime DOM instrumentation for `innerHTML`, `outerHTML`, `document.write`,
-  `insertAdjacentHTML`, `eval`, `setTimeout`, `setInterval`, `postMessage`, and framework
+  `insertAdjacentHTML`, `eval`, `setInterval`/`setTimeout`, `postMessage`, and framework
   sinks (React `dangerouslySetInnerHTML`, Vue `v-html`, Angular `bypassSecurityTrust*`, Navigation API),
   distinguishing *confirmed execution* from *static sink taint*.
+- **DOM attack-surface inventory + dynamic stages:** page scripts are statically
+  inventoried for sources/sinks, postMessage listeners (flagged when they lack an
+  origin check), clipboard handlers, read-but-never-assigned globals (DOM-clobbering
+  candidates), `script.src` assignments and JSONP endpoints, plus sanitizer
+  fingerprints (DOMPurify version/config, sanitize-html, js-xss). Leads are proven
+  in a real browser: cross-origin `postMessage` dispatch with a spoofed origin,
+  synthetic clipboard-paste dispatch, DOM-clobbering payloads through reflected
+  points, and CSP-gadget hunting (allowlisted-origin JSONP reflection proven
+  end-to-end). Mutation-XSS payload families (namespace confusion, integration
+  points, rawtext breakouts, `<selectedcontent>` re-clone, depth flattening) cover
+  sanitizer serialize/reparse differentials.
 - **Advanced Detection Modules (`--ast-analysis` / `--no-ast-analysis`, `--framework-bypass`, `--spa-crawl`, `--csp-bypass`, `--graphql-xss`, `--enhanced-sinks`, `--storage-xss`, `--service-worker`):**
   - **AST-based JavaScript Taint Analysis (`analysis/ast_taint.py`):** Pattern-based AST analysis tracking data flow from sources (location.hash, localStorage, postMessage) to sinks (innerHTML, eval, setTimeout) in minified/obfuscated code.
   - **Framework-Specific Sink Exploitation (`analysis/framework_sinks.py`):** Detects React, Vue, Angular, jQuery, and other frameworks to generate framework-specific XSS bypass payloads (React `dangerouslySetInnerHTML`, Vue `v-html`, Angular `bypassSecurityTrustHtml`, jQuery `html`/`append`).
@@ -252,6 +263,18 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   never plaintext secrets), expire by age (`--baseline-max-age`), invalidate on
   identity change, and are auto-captured for GET only — state-changing requests are
   never replayed, so their comparisons stay inconclusive by design.
+- **Stored-XSS surface tracing:** stored payloads are re-checked across render
+  surfaces — the page that accepted them, discovered pages, and print/export
+  variants (`?print=1`, `/print`) where payloads often render raw even when the
+  main view escapes them — with cross-session and stability re-checks before
+  browser confirmation.
+- **File-upload testing:** file fields are probed with marker SVG/HTML uploads
+  (multipart), following render candidates from the upload response and
+  confirming execution in the browser when the file is served back inline.
+- **Prototype-pollution gadgets:** static merge-sink/gadget inventory triggers
+  the runtime pollution proof automatically (no `--proto-pollution` needed):
+  a unique marker must appear on a fresh object before gadget exploitation
+  (jQuery, DOMPurify allow-lists, Vue, Lodash, js-xss, …) is attempted.
 - Optional browser screenshots for confirmed findings; preflight diagnostics with
   `--doctor`.
 
@@ -1384,11 +1407,14 @@ corpus at 5,000 payloads.
 
 ### Coverage benchmark
 
-`benchmarks/` contains a local-only fixture and a 33-case machine-readable corpus
+`benchmarks/` contains a local-only fixture and a 41-case machine-readable corpus
 covering reflected HTML/attribute/script/URL/SVG contexts, DOM sources (query, hash,
-storage, `window.name`, `postMessage`), API→DOM, delayed and framework rendering,
-stored XSS, authenticated routes, a self-linking duplicate-discovery endpoint and a
-per-case-capped multi-parameter endpoint, plus 13 negative controls (HTML-escaped,
+storage, `window.name`, `postMessage` — including a spoofed-origin rejection control),
+clipboard paste, DOM clobbering, CSP JSONP gadgets, prototype pollution, API→DOM,
+delayed and framework rendering, stored XSS (including print-view and blind-OOB
+callback cases), file-upload SVG, authenticated routes, a self-linking
+duplicate-discovery endpoint and a per-case-capped multi-parameter endpoint, plus
+13 negative controls (HTML-escaped,
 comment/textarea-inert, JSON-escaped JS string, safe `textContent` sink, sanitized
 DOM, volatile-timestamp/random-id/personalized template noise, inert JSON echo,
 static tokens). Every case has a ground-truth entry in `benchmarks/ground_truth.json`

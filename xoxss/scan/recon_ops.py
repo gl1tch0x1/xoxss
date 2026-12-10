@@ -285,12 +285,18 @@ class ReconMixin:
 
     async def _recon_external(self, domain: str, scheme: str) -> List[str]:
         extra: List[str] = []
-        toolkit = ExternalToolkit(
-            self.console,
-            timeout=max(30.0, self.args.timeout * 6),
-            max_results=max(100, self.args.max_urls * 2),
-        )
-        self.external_summary = toolkit.summary()
+        try:
+            toolkit = ExternalToolkit(
+                self.console,
+                timeout=max(30.0, self.args.timeout * 6),
+                max_results=max(100, self.args.max_urls * 2),
+            )
+            self.external_summary = toolkit.summary()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_recon_error("external recon", exc)
+            return []
         self.console.info(
             f"External recon tools: {self.external_summary}", important=False
         )

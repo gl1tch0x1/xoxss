@@ -73,6 +73,7 @@ class MarkerRegistration:
     method: str = "GET"
     payload: str = ""
     created: str = ""
+    created_epoch: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -83,6 +84,7 @@ class MarkerRegistration:
             "method": self.method,
             "payload": self.payload,
             "created": self.created,
+            "created_epoch": self.created_epoch,
         }
 
 
@@ -125,11 +127,15 @@ class OOBManager:
         *,
         poll_interval: float = 5.0,
         max_hits: int = 500,
+        registration_ttl: float = 86400.0,
     ):
         self.console = console
         self.source = source
         self.poll_interval = max(1.0, poll_interval)
         self.max_hits = max(1, max_hits)
+        # Blind probes expire: a callback arriving a day later cannot be
+        # attributed to a scan that ended long ago.  0 disables expiry.
+        self.registration_ttl = max(0.0, float(registration_ttl))
         self.registrations: Dict[str, MarkerRegistration] = {}
         self.hits: List[OOBHit] = []
         self._seen: Set[str] = set()
@@ -177,12 +183,27 @@ class OOBManager:
             method=method.upper(),
             payload=payload,
             created=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            created_epoch=time.time(),
         )
         self.registrations[marker] = registration
         return registration
 
+    def _expire_registrations(self) -> None:
+        if not self.registration_ttl:
+            return
+        now = time.time()
+        expired = [
+            marker
+            for marker, reg in self.registrations.items()
+            if reg.created_epoch and now - reg.created_epoch > self.registration_ttl
+        ]
+        for marker in expired:
+            del self.registrations[marker]
+            self.console.debug(f"OOB registration expired for marker {marker}")
+
     async def poll_once(self) -> List[OOBHit]:
         async with self._lock:
+            self._expire_registrations()
             try:
                 hits = await self.source.poll()
             except Exception as exc:

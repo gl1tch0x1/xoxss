@@ -7,7 +7,7 @@ through :class:`ProbeMixin`, so the public surface is unchanged.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from xoxss.analysis.dangling import build_dangling_payloads, detect_dangling
@@ -55,6 +55,41 @@ _DANGLING_CONTEXTS: frozenset = frozenset(
 )
 
 
+_MXSS_SHAPE_MARKERS = (
+    "<math",
+    "<mglyph",
+    "selectedcontent",
+    "<template for=",
+    "<template patchsrc",
+    "annotation-xml",
+    "foreignobject",
+    "</noscript><img",
+    "</textarea><img",
+    "constructor.constructor",
+)
+
+
+def _is_mxss_shape(template: str) -> bool:
+    lowered = template.lower()
+    if any(marker in lowered for marker in _MXSS_SHAPE_MARKERS):
+        return True
+    # Depth-flattening shape: hundreds of nested <svg> opens.
+    return lowered.count("<svg>") >= 20
+
+
+def prioritize_mxss_payloads(templates: Sequence[str], sanitizers: Sequence[str]) -> List[str]:
+    """Stable-partition mXSS shapes first when the target uses a known
+    sanitizer (from the DOM-surface fingerprint): against a sanitizing
+    renderer those shapes are the ones that can mutate into execution,
+    so they deserve the front of the payload budget."""
+    items = list(templates)
+    if not sanitizers:
+        return items
+    mxss = [t for t in items if _is_mxss_shape(t)]
+    rest = [t for t in items if not _is_mxss_shape(t)]
+    return [*mxss, *rest]
+
+
 class ProbeMixin:
     """Reflection probing and per-point execution for XSSScanner."""
 
@@ -98,6 +133,12 @@ class ProbeMixin:
     test_plans: Any
     transform_payload: Any
     waf: Any
+
+    def _prioritize_sanitizer_payloads(self, templates: List[str]) -> List[str]:
+        sanitizers = self.state.extra.get("dom_surface_sanitizers") or []
+        if not sanitizers:
+            return templates
+        return prioritize_mxss_payloads(templates, [str(s) for s in sanitizers])
 
     async def _probe_reflection(
         self,
@@ -552,7 +593,9 @@ class ProbeMixin:
         templates = (
             []
             if self._ai_only or not plan.allows("targeted_payloads")
-            else self.payloads.payloads_for(info.context, self.args.max_payloads)
+            else self._prioritize_sanitizer_payloads(
+                self.payloads.payloads_for(info.context, self.args.max_payloads)
+            )
         )
         if getattr(self.args, "adaptive_payloads", False):
             probe_templates = list(templates)

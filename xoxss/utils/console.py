@@ -17,7 +17,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from xoxss.core.finding import Finding
@@ -171,6 +171,10 @@ class Console:
             if not self._events_error_reported:
                 self._events_error_reported = True
                 self.warn(f"Cannot write event stream {self._events_path}: {exc}")
+
+    def audit_summary(self) -> Dict[str, Any]:
+        """Hash-chain head for the JSONL event stream (finalize/audit)."""
+        return {"events": self._events_count, "head": self._events_prev_hash}
 
     def start_status(self) -> None:
         if not self._status_enabled or self._status_thread is not None:
