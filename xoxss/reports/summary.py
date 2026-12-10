@@ -28,6 +28,7 @@ class SummaryMixin:
         target: str
         endpoints: Any
         findings: List[Any]
+        leads: List[Any]
         vulnerable_libs: List[Any]
         jsonp_findings: List[Any]
         csp_issues: List[Any]
@@ -58,6 +59,7 @@ class SummaryMixin:
         self._print_summary_verdict(total)
         self._print_detector_failures(stats)
         self._print_findings_section()
+        self._print_leads_section()
         self._print_vulnerable_libs_section()
         self._print_jsonp_section()
         self._print_issue_sections()
@@ -90,6 +92,15 @@ class SummaryMixin:
             ),
             ("PAYLOADS TESTED", f"{stats.payloads} / {stats.payload_pool or 'unknown'}", ""),
         ]
+        lead_count = len(getattr(self, "leads", []) or [])
+        if lead_count:
+            header.append(
+                (
+                    "UNVERIFIED LEADS",
+                    f"{lead_count} (not counted as findings)",
+                    bcolors.GREY,
+                )
+            )
         header_width = max(len(label) for label, _, _ in header)
         for label, value, style in header:
             reset = bcolors.ENDC if style else ""
@@ -117,6 +128,7 @@ class SummaryMixin:
             ("OOB markers / hits", f"{stats.oob_registered} / {stats.oob_hits}"),
             ("External findings", str(stats.external_findings)),
             ("Injection points", str(stats.points)),
+            ("Unverified leads", str(len(getattr(self, "leads", []) or []))),
             ("Payloads sent", str(stats.payloads)),
             ("HTTP requests", str(stats.requests)),
             ("HTTP errors", str(stats.errors)),
@@ -207,11 +219,17 @@ class SummaryMixin:
             )
         else:
             console.raw(
-                f"  {bcolors.OKGREEN}{glyph} no findings in this pass{bcolors.ENDC}"
+                f"  {bcolors.OKGREEN}{glyph} no verified findings in this pass{bcolors.ENDC}"
             )
+            lead_count = len(getattr(self, "leads", []) or [])
+            if lead_count:
+                console.raw(
+                    f"  {bcolors.GREY}{lead_count} unverified lead(s) recorded "
+                    f"separately (see report leads / summary below){bcolors.ENDC}"
+                )
             console.raw(
                 f"  {bcolors.GREY}add --blind/--interactsh for out-of-band coverage; "
-                f"--report-reflections surfaces inert leads{bcolors.ENDC}"
+                f"--report-reflections also collects inert-reflection leads{bcolors.ENDC}"
             )
 
     def _print_detector_failures(self, stats: Any) -> None:
@@ -255,6 +273,29 @@ class SummaryMixin:
             console.raw(
                 f"      {truncate(finding.url, 150)}  "
                 f"{bcolors.DIM}id={finding.finding_id}{bcolors.ENDC}"
+            )
+
+    def _print_leads_section(self) -> None:
+        leads = list(getattr(self, "leads", []) or [])
+        if not leads:
+            return
+        console = self.console
+        console.raw("")
+        console.raw(
+            f"{bcolors.BOLD}Unverified leads{bcolors.ENDC} "
+            f"{bcolors.GREY}({len(leads)} candidate(s) without execution proof - "
+            f"not findings){bcolors.ENDC}"
+        )
+        for lead in leads[:5]:
+            console.raw(
+                f"  {bcolors.GREY}[LOW]{bcolors.ENDC} "
+                f"{lead.kind} - {lead.parameter} ({lead.method})"
+            )
+            console.raw(f"      {truncate(lead.url, 150)}")
+        if len(leads) > 5:
+            console.raw(
+                f"  {bcolors.GREY}... and {len(leads) - 5} more "
+                f"(full list in the JSON report 'leads' array){bcolors.ENDC}"
             )
 
     def _print_vulnerable_libs_section(self) -> None:

@@ -363,6 +363,7 @@ def build_parser(
     injection.add_argument("--mutation-probe-limit", type=int, default=12, help="maximum transformation probes per endpoint (default: 12, hard cap: 14)")
     injection.add_argument("--adaptive-payloads", action="store_true", help="add bounded whitespace/quote and empirically observed Unicode payload variants")
     injection.add_argument("--scan-headers", action="store_true", help="test header reflection (one marker per header, batched)")
+    injection.add_argument("--cookie-test-limit", type=int, default=10, help="maximum cookies to probe for cookie XSS (default: 10)")
     injection.add_argument("--header-list", nargs="+", help="custom header names to inject")
     injection.add_argument(
         "--exclude-header",
@@ -417,7 +418,7 @@ def build_parser(
     injection.add_argument(
         "--report-reflections",
         action="store_true",
-        help="also report reflections / static candidates that could not be executed",
+        help="also collect reflections / static candidates that could not be executed as unverified leads (reported separately from findings)",
     )
     injection.add_argument(
         "--check-libs",
@@ -451,6 +452,12 @@ def build_parser(
         "--oob-file",
         metavar="PATH",
         help="tail a local JSON-lines/text collector file (requires --blind or --interactsh for the callback)",
+    )
+    oob.add_argument(
+        "--interactsh-token",
+        metavar="TOKEN",
+        default="",
+        help="auth token for a self-hosted interactsh server (or set XOXSS_INTERACTSH_TOKEN)",
     )
     oob.add_argument("--oob-interval", type=float, default=5.0, help="seconds between OOB polls (default: 5)")
     oob.add_argument(

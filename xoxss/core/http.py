@@ -655,7 +655,7 @@ class HttpEngine:
                 )
                 if self._use_smart_rate and self._smart_limiter:
                     self._smart_limiter.record_request(
-                        success=False, elapsed=delay, is_retry=True
+                        success=False, elapsed=0.0, is_retry=True
                     )
             except socket.gaierror as exc:
                 host = urlsplit(url).hostname or "unknown host"
@@ -692,7 +692,7 @@ class HttpEngine:
                     self._host_failures[host] += 1
                 if self._use_smart_rate and self._smart_limiter:
                     self._smart_limiter.record_request(
-                        success=False, elapsed=delay, is_retry=True
+                        success=False, elapsed=0.0, is_retry=True
                     )
 
         self.stats.errors += 1
@@ -769,6 +769,10 @@ class HttpEngine:
                 self.stats.errors += 1
                 return HttpResponse(url=current_url, error="request budget exhausted")
             await self._apply_rate_limit(urlsplit(current_url).hostname or "")
+            # Response-time measurement starts after limiting: including the
+            # limiter wait would feed the wait back into the adaptive rate
+            # and collapse it to the floor (self-reinforcing slowdown).
+            started = time.monotonic()
             sent_headers, sent_body = self._sent_request(
                 current_url, headers, current_data, current_json
             )
@@ -865,7 +869,10 @@ class HttpEngine:
         # Track for smart rate limiter
         if self._use_smart_rate and self._smart_limiter:
             self._smart_limiter.record_request(
-                success=response.status < 400,
+                # 4xx (including the 404s path probing/fuzzing generates by
+                # design) means the server answered; only 5xx counts as a
+                # limiter failure.
+                success=response.status < 500,
                 elapsed=elapsed,
                 is_retry=False,
             )
@@ -1034,7 +1041,7 @@ class HttpEngine:
                 )
                 if self._use_smart_rate and self._smart_limiter:
                     self._smart_limiter.record_request(
-                        success=False, elapsed=delay, is_retry=True
+                        success=False, elapsed=0.0, is_retry=True
                     )
             except Exception as exc:
                 dns_exc = exc if isinstance(exc, socket.gaierror) else getattr(exc, "os_error", None)
@@ -1053,7 +1060,7 @@ class HttpEngine:
                     self._host_failures[host] += 1
                 if self._use_smart_rate and self._smart_limiter:
                     self._smart_limiter.record_request(
-                        success=False, elapsed=delay, is_retry=True
+                        success=False, elapsed=0.0, is_retry=True
                     )
         self.stats.errors += 1
         return HttpResponse(url=url, error=last_error)
@@ -1144,6 +1151,8 @@ class HttpEngine:
                 self.stats.errors += 1
                 return HttpResponse(url=current_url, error="request budget exhausted")
             await self._apply_rate_limit(urlsplit(current_url).hostname or "")
+            # See _follow_redirects: never include limiter wait in elapsed.
+            started = time.monotonic()
             request_headers, sent_body = self._sent_request(
                 current_url, headers, current_data, current_json
             )
@@ -1254,7 +1263,7 @@ class HttpEngine:
             )
         if self._use_smart_rate and self._smart_limiter:
             self._smart_limiter.record_request(
-                success=status < 400, elapsed=elapsed, is_retry=False
+                success=status < 500, elapsed=elapsed, is_retry=False
             )
         return result
 

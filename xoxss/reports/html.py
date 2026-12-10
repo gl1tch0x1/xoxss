@@ -13,6 +13,7 @@ from xoxss.reports.common import (
     VERSION,
     fmt_duration,
     iter_report_findings,
+    iter_report_leads,
     now_iso,
     truncate,
 )
@@ -138,6 +139,7 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             _card("Upload forms", len(scanner.file_upload_findings)),
             _card("GraphQL", len(scanner.graphql_endpoints)),
             _card("XSS Findings", len(iter_report_findings(scanner))),
+            _card("Unverified leads", len(iter_report_leads(scanner))),
         ]
     )
 
@@ -554,6 +556,29 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
                 "<table><tbody>" + "".join(detail_rows) + "</tbody></table></div><br>"
             )
         content_parts.append("".join(details))
+
+    if iter_report_leads(scanner):
+        lead_rows = []
+        for lead in iter_report_leads(scanner):
+            lead_rows.append(
+                "<tr>"
+                f'<td><span class="badge {html_lib.escape(lead.confidence)}">'
+                f"{html_lib.escape(lead.confidence)}</span></td>"
+                f"<td>{html_lib.escape(lead.kind)}</td>"
+                f"<td><code>{html_lib.escape(lead.parameter)}</code></td>"
+                f"<td><code>{html_lib.escape(truncate(lead.url, 300))}</code></td>"
+                f"<td>{html_lib.escape(truncate(lead.detail or lead.evidence, 300))}</td>"
+                "</tr>"
+            )
+        content_parts.append(
+            "<h2>Unverified Leads</h2>"
+            "<p>Low-confidence candidates without execution proof (inert "
+            "reflections, static pattern hits). They are <strong>not</strong> "
+            "findings and are excluded from the findings count above.</p>"
+            "<table><thead><tr><th>Confidence</th><th>Type</th><th>Parameter</th>"
+            "<th>URL</th><th>Why unverified</th></tr></thead>"
+            "<tbody>" + "".join(lead_rows) + "</tbody></table>"
+        )
 
     if not content_parts:
         content = '<div class="empty">No XSS findings were confirmed.</div>'

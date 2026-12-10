@@ -71,6 +71,27 @@ def test_pool_borrow_recycles_after_limit() -> None:
     asyncio.run(scenario())
 
 
+def test_pool_borrow_times_out_when_worker_is_wedged() -> None:
+    """A held worker must not block acquisition forever (regression: the
+    borrow loop had no overall deadline)."""
+    import time
+
+    async def scenario() -> None:
+        pool = BrowserPool(Console(quiet=True, log_file=None), 1, cast(Any, _FakeEngine), recycle_after=90)
+        await pool.start()
+        async with pool.borrow():
+            started = time.monotonic()
+            try:
+                async with pool.borrow(timeout=0.5):
+                    raise AssertionError("second borrow should have timed out")
+            except TimeoutError:
+                pass
+            assert time.monotonic() - started < 5
+        await pool.stop()
+
+    asyncio.run(scenario())
+
+
 def test_pool_replaces_crashed_engine() -> None:
     _FakeEngine.created = 0
 

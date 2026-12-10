@@ -28,12 +28,21 @@ def iter_report_findings(scanner: Any) -> list:
     return list(getattr(scanner, "findings", []) or [])
 
 
+def iter_report_leads(scanner: Any) -> list:
+    """Unverified low-confidence leads, reported apart from findings."""
+    filtered = getattr(scanner, "report_leads", None)
+    if filtered is not None:
+        return list(filtered)
+    return list(getattr(scanner, "leads", []) or [])
+
+
 __all__ = [
     "APP_NAME",
     "VERSION",
     "field_getter",
     "fmt_duration",
     "iter_report_findings",
+    "iter_report_leads",
     "now_iso",
     "truncate",
 ]

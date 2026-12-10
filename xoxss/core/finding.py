@@ -316,6 +316,10 @@ class ScanStats:
     findings: int = 0
     browser_checks: int = 0
     endpoints: int = 0
+    # Unverified low-confidence candidates kept out of ``findings``: they are
+    # reported under a separate leads section and never counted as findings,
+    # printed as finding blocks, or able to fail a run via --fail-on.
+    leads: int = 0
     js_files: int = 0
     js_exposures: int = 0
     subdomains: int = 0

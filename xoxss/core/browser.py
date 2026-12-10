@@ -1088,19 +1088,40 @@ class BrowserPool:
             self.console.info(f"Browser pool: {len(self.engines)} workers")
         return len(self.engines)
 
+    # Overall ceiling for one queue acquisition.  Legitimate waits behind a
+    # busy worker can be long, so this is generous — but bounded: a wedged
+    # engine that never returns to the queue must not hang the whole scan.
+    BORROW_TIMEOUT = 600.0
+
     @asynccontextmanager
-    async def borrow(self) -> AsyncIterator[BrowserLike]:
+    async def borrow(
+        self, timeout: Optional[float] = None
+    ) -> AsyncIterator[BrowserLike]:
         if self._queue is None or not self.engines:
             raise RuntimeError("browser pool is not running")
+        effective = self.BORROW_TIMEOUT if timeout is None else timeout
+        deadline = asyncio.get_running_loop().time() + effective if effective else None
         while True:
             if not self.engines:
                 raise RuntimeError("browser pool has no active engines")
+            wait = 1.0
+            if deadline is not None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "timed out waiting for a browser worker to become available"
+                    )
+                wait = min(wait, remaining)
             try:
-                engine = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+                engine = await asyncio.wait_for(self._queue.get(), timeout=wait)
                 break
             except asyncio.TimeoutError:
                 if not self.engines:
                     raise RuntimeError("browser pool has no active engines") from None
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError(
+                        "timed out waiting for a browser worker to become available"
+                    ) from None
                 continue
         try:
             yield engine

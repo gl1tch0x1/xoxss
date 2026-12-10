@@ -38,8 +38,9 @@ class SmartRateLimiter:
         # Statistics
         self._stats = RateLimitStats()
         self._response_times = deque(maxlen=100)
-        self._successes = deque(maxlen=50)
-        self._failures = deque(maxlen=50)
+        # Single recent-outcomes window (True=success) so the error rate
+        # reflects recent behaviour and can recover after a failure burst.
+        self._outcomes = deque(maxlen=100)
 
         # Retry-After handling
         self._retry_after_delays: Dict[str, float] = {}
@@ -78,14 +79,14 @@ class SmartRateLimiter:
         """
         self._stats.total_requests += 1
         self._stats.total_time += elapsed
-        self._response_times.append(elapsed)
+        if elapsed > 0:
+            self._response_times.append(elapsed)
 
+        self._outcomes.append(bool(success))
         if success:
             self._stats.successful_requests += 1
-            self._successes.append(1)
         else:
             self._stats.failed_requests += 1
-            self._failures.append(1)
 
         # Handle Retry-After
         if retry_after:
@@ -104,7 +105,12 @@ class SmartRateLimiter:
         if self._response_times:
             self._stats.avg_response_time = sum(self._response_times) / len(self._response_times)
 
-        if self._stats.total_requests > 0:
+        # Recent-window error rate: an all-time ratio can never recover once
+        # early probing/fuzzing 404s (or a transient outage) poison it.
+        if self._outcomes:
+            failures = sum(1 for ok in self._outcomes if not ok)
+            self._stats.error_rate = failures / len(self._outcomes)
+        elif self._stats.total_requests > 0:
             self._stats.error_rate = self._stats.failed_requests / self._stats.total_requests
 
         self._stats.current_rate = self.current_rate
@@ -147,8 +153,7 @@ class SmartRateLimiter:
         self.current_rate = self.initial_rate
         self._stats = RateLimitStats()
         self._response_times.clear()
-        self._successes.clear()
-        self._failures.clear()
+        self._outcomes.clear()
         self._retry_after_delays.clear()
 
     def set_rate(self, rate: float) -> None:

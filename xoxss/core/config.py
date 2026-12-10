@@ -185,7 +185,7 @@ class ScanConfig:
     payload_catalog: bool = True
     list_encoders: bool = False
     list_payload_catalog: bool = False
-    cookie_test_limit: int = 5
+    cookie_test_limit: int = 10
     payload_dir: Optional[str] = None
     payload_files: List[str] = field(default_factory=list)
     _payload_engine: Optional[Any] = None
@@ -233,6 +233,7 @@ class ScanConfig:
     # Out-of-band verification
     blind: Optional[str] = None
     interactsh: Optional[str] = None
+    interactsh_token: str = ""
     oob_poll: Optional[str] = None
     oob_file: Optional[str] = None
     oob_interval: float = 5.0

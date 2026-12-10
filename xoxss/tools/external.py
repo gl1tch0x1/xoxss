@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -490,17 +491,31 @@ class ToolRunner:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.cwd,
             )
-            if input_text is not None and proc.stdin:
-                try:
-                    proc.stdin.write(input_text.encode("utf-8", errors="replace"))
-                    await proc.stdin.drain()
-                except Exception:
-                    pass
-                finally:
-                    proc.stdin.close()
-            stdout_data = await self._read_stream(proc.stdout, MAX_OUTPUT)
-            stderr_data = await self._read_stream(proc.stderr, MAX_OUTPUT // 4 + 256)
-            await asyncio.wait_for(proc.wait(), timeout=timeout or self.timeout)
+            effective_timeout = timeout or self.timeout
+
+            async def _collect() -> Tuple[bytes, bytes]:
+                # Stdin write, stream reads and process exit are all awaited
+                # together under one deadline: awaiting EOF (or a stdin
+                # drain) before arming the timeout hangs forever on a child
+                # that never closes/reads its pipes, which is exactly how a
+                # wedged external tool used to stall a whole god-mode scan.
+                if input_text is not None and proc.stdin:
+                    try:
+                        proc.stdin.write(input_text.encode("utf-8", errors="replace"))
+                        await proc.stdin.drain()
+                    except Exception:
+                        pass
+                    finally:
+                        with suppress(Exception):
+                            proc.stdin.close()
+                stdout_data, stderr_data = await asyncio.gather(
+                    self._read_stream(proc.stdout, MAX_OUTPUT),  # type: ignore[arg-type]
+                    self._read_stream(proc.stderr, MAX_OUTPUT // 4 + 256),  # type: ignore[arg-type]
+                )
+                await proc.wait()
+                return stdout_data, stderr_data
+
+            stdout_data, stderr_data = await asyncio.wait_for(_collect(), timeout=effective_timeout)
             return ToolResult(
                 tool=tool,
                 command=command,
@@ -514,6 +529,8 @@ class ToolRunner:
                     proc.kill()
                 except Exception:
                     pass
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=5)
             return ToolResult(tool=tool, command=command, returncode=-1, timed_out=True, stderr="timeout")
         except Exception as exc:
             return ToolResult(tool=tool, command=command, returncode=-1, stderr=str(exc))

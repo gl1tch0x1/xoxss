@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from xoxss.reports.common import APP_NAME, fmt_duration, iter_report_findings
+from xoxss.reports.common import APP_NAME, fmt_duration, iter_report_findings, iter_report_leads
 from xoxss.reports.json import report_payload
 
 if TYPE_CHECKING:
@@ -39,6 +39,7 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
         f"- **Response splitting:** {scanner.stats.response_splitting_hits}",
         f"- **Detector failures:** {data['stats'].get('analyzer_errors', 0)}",
         f"- **XSS Findings:** {len(iter_report_findings(scanner))}",
+        f"- **Unverified leads:** {len(iter_report_leads(scanner))}",
         "",
     ]
     if data.get("coverage_notes"):
@@ -293,4 +294,24 @@ def write_markdown_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C90
             ]
     else:
         lines.append("No XSS findings.")
+
+    if iter_report_leads(scanner):
+        lines += [
+            "## Unverified Leads",
+            "",
+            "Low-confidence candidates without execution proof (inert "
+            "reflections, static pattern hits). These are **not** findings "
+            "and are excluded from the XSS Findings count above.",
+            "",
+            "| # | Type | Method | Parameter | URL | Why unverified |",
+            "|---|------|--------|-----------|-----|----------------|",
+        ]
+        for index, lead in enumerate(iter_report_leads(scanner), 1):
+            url = lead.url.replace("|", "%7C")
+            why = (lead.detail or lead.evidence or "").replace("|", "%7C").replace("\n", " ")
+            lines.append(
+                f"| {index} | {lead.kind} | {lead.method} | `{lead.parameter}` | {url} | {why} |"
+            )
+        lines.append("")
+
     path.write_text("\n".join(lines), encoding="utf-8")

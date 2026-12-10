@@ -63,8 +63,9 @@ try:
         catalog_total,
     )
     HAS_ADVANCED = True
-except Exception:
+except Exception as _advanced_exc:  # pragma: no cover - surfaced in __init__ when requested
     HAS_ADVANCED = False
+    _ADVANCED_IMPORT_ERROR = str(_advanced_exc)
     build_blind_payloads = None  # type: ignore
     CATALOG_SOURCE = ""
     PAYLOAD_CATALOG = ()  # type: ignore
@@ -85,7 +86,8 @@ try:
         fingerprint as fingerprint_waf,
         looks_blocked,
     )
-except Exception:  # pragma: no cover - keeps the scanner importable in isolation
+except Exception as _waf_exc:  # pragma: no cover - keeps the scanner importable in isolation
+    _WAF_IMPORT_ERROR = str(_waf_exc)
     HEADER_SIGNATURES = {}  # type: ignore
     BODY_SIGNATURES = {}  # type: ignore
     BLOCK_WORDS = ()  # type: ignore
@@ -184,6 +186,7 @@ try:
     HAS_HYBRID = True
 except Exception as _hybrid_exc:  # pragma: no cover
     HAS_HYBRID = False
+    _HYBRID_IMPORT_ERROR = str(_hybrid_exc)
     DfgSlicer = None  # type: ignore
     ContextMutator = None  # type: ignore
     LLMTriageEngine = None  # type: ignore
@@ -243,8 +246,9 @@ try:
         resolve_ai_model,
     )
     HAS_AI = True
-except Exception:  # pragma: no cover - optional integration edge case
+except Exception as _ai_exc:  # pragma: no cover - optional integration edge case
     HAS_AI = False
+    _AI_IMPORT_ERROR = str(_ai_exc)
     AIAnalyzer = None  # type: ignore
     DEFAULT_AI_ENDPOINT = ""  # type: ignore
     DEFAULT_AI_MODEL = ""  # type: ignore
@@ -566,10 +570,16 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.diagnostics = Diagnostics(self.stats)
         self.waf = WAFReport()
         self.findings: List[Finding] = []
+        # Low-confidence candidates (inert reflections, static pattern hits,
+        # external-tool matches) are unverified leads, not findings: kept
+        # apart so they cannot inflate finding counts, flood the console, or
+        # resurrect as findings on resume.  Surfaced in reports separately.
+        self.leads: List[Finding] = []
         self._finding_keys: Set[str] = set()
         self._finding_index: Dict[str, Finding] = {}
         self._confirmed_contexts: Set[Tuple[str, str, str]] = set()
-        
+        self._warn_about_unavailable_modules(args)
+
         # Initialize advanced analyzers.  The classes are imported behind
         # optional-dependency guards, so the attributes stay loosely typed.
         self.csp_bypass: Optional[Any] = None
@@ -615,7 +625,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             self.interactsh_client = InteractshClient(
                 console,
                 server=interactsh_server if isinstance(interactsh_server, str) else "oast.pro",
-                token=getattr(args, "interactsh_token", "") or "",
+                token=getattr(args, "interactsh_token", "") or os.environ.get("XOXSS_INTERACTSH_TOKEN", ""),
                 insecure=getattr(args, "insecure", False),
                 timeout=getattr(args, "timeout", 15.0),
                 proxy=getattr(args, "proxy", None),
@@ -1002,6 +1012,43 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 )
             )
 
+    def _warn_about_unavailable_modules(self, args: Any) -> None:
+        """Surface optional-module import failures instead of silently
+        no-op'ing requested features.  Always-on subsystems (WAF
+        fingerprinting, extended static analyzers) warn unconditionally;
+        opt-in ones warn only when the user asked for them.
+        """
+        mod = globals()
+        if fingerprint_waf is None:
+            self.console.warn(
+                "WAF fingerprinting unavailable (detection.waf failed to import: "
+                f"{mod.get('_WAF_IMPORT_ERROR', 'unknown error')})"
+            )
+        if not HAS_EXTENDED:
+            self.console.warn(
+                "Extended static surface analyzers unavailable "
+                f"(import failed: {mod.get('_EXTENDED_IMPORT_ERROR', 'unknown error')})"
+            )
+        advanced_flags = ("mxss", "proto_pollution", "graphql", "graphql_xss", "smart_rate")
+        if not HAS_ADVANCED and any(getattr(args, flag, False) for flag in advanced_flags):
+            self.console.warn(
+                "Advanced payload/analyzer module unavailable - requested "
+                "--mxss/--proto-pollution/--graphql features are disabled "
+                f"(import failed: {mod.get('_ADVANCED_IMPORT_ERROR', 'unknown error')})"
+            )
+        if not HAS_AI and (getattr(args, "ai", False) or getattr(args, "ai_key", None)):
+            self.console.warn(
+                "AI payload generation unavailable (analysis.ai failed to import: "
+                f"{mod.get('_AI_IMPORT_ERROR', 'unknown error')})"
+            )
+        if not HAS_HYBRID and (
+            getattr(args, "hybrid", False) or getattr(args, "oracle_verify", False)
+        ):
+            self.console.warn(
+                "Hybrid analysis (DFG slicer / execution oracle) unavailable "
+                f"(import failed: {mod.get('_HYBRID_IMPORT_ERROR', 'unknown error')})"
+            )
+
     # -- top level --------------------------------------------------------------------
     async def run(self) -> List[Finding]:
         browser_available = False
@@ -1016,9 +1063,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             if not self._print_briefing():
                 self.console.info(f"Target: {self.target}")
             if self.state.scanned:
+                lead_note = f", {len(self.leads)} stored lead(s)" if self.leads else ""
                 self.console.info(
                     f"Resume checkpoint: {len(self.state.scanned)} URL(s), "
-                    f"{len(self.findings)} stored finding(s)"
+                    f"{len(self.findings)} stored finding(s){lead_note}"
                 )
 
             self.console.rule("recon & waf fingerprint")
@@ -1156,19 +1204,42 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
 
     def _load_state(self) -> None:
         fields = set(Finding.__dataclass_fields__)
-        for raw in self.state.findings:
+        # Leads persisted by older runs live inside ``state.findings``; newer
+        # runs store them in ``extra['leads']``.  Either way a low-confidence
+        # entry restores as a lead, never as a finding, so stale unverified
+        # output cannot resurrect into the findings count on a fresh run.
+        stored_leads = self.state.extra.get("leads")
+        raw_entries: List[Any] = list(self.state.findings)
+        if isinstance(stored_leads, list):
+            raw_entries.extend(stored_leads)
+        kept_finding_dicts: List[Any] = []
+        restored_leads: List[Finding] = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict):
+                continue
             try:
                 finding = Finding(**{key: value for key, value in raw.items() if key in fields})
             except Exception:
                 continue
             if not enforce_finding_policy(finding):
                 continue
+            normalize_finding_evidence(finding)
             if finding.key() in self._finding_keys:
                 continue
-            self.findings.append(finding)
             self._finding_keys.add(finding.key())
             self._finding_index[finding.dedupe_key()] = finding
+            if finding.confidence == "low":
+                self.leads.append(finding)
+                restored_leads.append(finding)
+            else:
+                self.findings.append(finding)
+                kept_finding_dicts.append(raw)
+        # Prune the checkpoint: findings keep only medium+ entries and leads
+        # move to extra['leads'], so the next save preserves the separation.
+        self.state.findings = kept_finding_dicts
+        self.state.extra["leads"] = [lead.to_dict() for lead in restored_leads]
         self.stats.findings = len(self.findings)
+        self.stats.leads = len(self.leads)
         if self.state.waf:
             self.waf = WAFReport(names=list(self.state.waf))
         if self.access_bypass is not None:
@@ -1357,6 +1428,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             source = InteractshClient(
                 self.console,
                 server=server,
+                token=getattr(self.args, "interactsh_token", "") or os.environ.get("XOXSS_INTERACTSH_TOKEN", ""),
                 proxy=getattr(self.args, "proxy", None),
                 insecure=getattr(self.args, "insecure", False),
                 timeout=max(8.0, self.args.timeout),
@@ -3150,6 +3222,38 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         except Exception as exc:
             self.console.debug(f"Evidence bundle save failed for {getattr(finding,'finding_id','')}: {exc}")
 
+    def _persist_lead(self, finding: Finding) -> None:
+        """Checkpoint a lead under ``state.extra['leads']`` (never findings).
+
+        Leads are best-effort resume context: a debounced save is enough, and
+        periodic checkpoint writes flush them without a disk round-trip per
+        lead.
+        """
+        try:
+            stored = self.state.extra.get("leads")
+            if not isinstance(stored, list):
+                stored = []
+                self.state.extra["leads"] = stored
+            stored.append(finding.to_dict())
+            self.state.save()
+        except Exception as exc:  # pragma: no cover - defensive
+            self.console.debug(f"Lead checkpoint failed for {finding.finding_id}: {exc}")
+
+    def _remove_persisted_lead(self, finding: Finding) -> None:
+        try:
+            stored = self.state.extra.get("leads")
+            if isinstance(stored, list):
+                self.state.extra["leads"] = [
+                    item
+                    for item in stored
+                    if not (
+                        isinstance(item, dict)
+                        and str(item.get("finding_id") or "") == finding.finding_id
+                    )
+                ]
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     def add_finding(self, finding: Finding) -> bool:
         if not enforce_finding_policy(finding):
             self.console.debug(
@@ -3158,6 +3262,12 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             return False
         # Evidence-state normalization/guard (backward compatible).
         normalize_finding_evidence(finding)
+        # Low-confidence candidates are unverified leads, not findings.  They
+        # are collected and reported separately so inert reflections and
+        # static pattern hits cannot flood the findings list, the console,
+        # --fail-on, or resume counts.  A stronger duplicate later (e.g. a
+        # browser-confirmed execution) replaces the lead with a real finding.
+        is_lead = finding.confidence == "low"
         dedupe = finding.dedupe_key()
         existing = self._finding_index.get(dedupe)
         if existing is not None:
@@ -3173,18 +3283,26 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                     f"{existing.confidence}): {finding.kind} on {truncate(finding.url, 100)}"
                 )
                 return False
-            try:
-                index = self.findings.index(existing)
-            except ValueError:
-                index = -1
-            if index >= 0:
-                self.findings[index] = finding
-            else:
+            if any(item is existing for item in self.leads):
+                # Lead upgraded to a real finding: drop the lead everywhere.
+                self.leads = [item for item in self.leads if item is not existing]
+                self.stats.leads = len(self.leads)
+                self._remove_persisted_lead(existing)
                 self.findings.append(finding)
+                self.state.add_finding(finding)
+            else:
+                try:
+                    index = self.findings.index(existing)
+                except ValueError:
+                    index = -1
+                if index >= 0:
+                    self.findings[index] = finding
+                else:
+                    self.findings.append(finding)
+                self.state.replace_finding(existing, finding)
             self._finding_index[dedupe] = finding
             self._finding_keys.add(finding.key())
             self.stats.findings = len(self.findings)
-            self.state.replace_finding(existing, finding)
             self.state.save(force=True)
             self._persist_finding_evidence(finding)
             self.console.event("finding", target=self.target, finding=finding.to_dict())
@@ -3195,6 +3313,15 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             return False
         self._finding_keys.add(key)
         self._finding_index[dedupe] = finding
+        if is_lead:
+            self.leads.append(finding)
+            self.stats.leads = len(self.leads)
+            self._persist_lead(finding)
+            self.console.debug(
+                f"Unverified lead withheld from findings ({finding.kind} on "
+                f"{truncate(finding.url, 100)}); recorded in report leads"
+            )
+            return True
         self.findings.append(finding)
         self.stats.findings = len(self.findings)
         self.state.add_finding(finding)

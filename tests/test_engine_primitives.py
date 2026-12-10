@@ -462,7 +462,7 @@ class ScriptedPool:
         self.leases = 0
 
     @asynccontextmanager
-    async def borrow(self) -> AsyncIterator[ScriptedBrowser]:
+    async def borrow(self, timeout: Any = None) -> AsyncIterator[ScriptedBrowser]:
         self.leases += 1
         yield self.engines[0]
 

@@ -73,6 +73,11 @@ class ReportingMixin:
         return build_poc(point, payload)
 
     @property
+    def report_leads(self) -> List[Finding]:
+        """Unverified leads-collected candidates (kept out of findings)."""
+        return list(getattr(self, "leads", []) or [])
+
+    @property
     def report_findings(self) -> List[Finding]:
         """Findings visible in reports after the optional confidence floor.
 

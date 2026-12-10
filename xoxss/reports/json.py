@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict
 
-from xoxss.reports.common import APP_NAME, VERSION, iter_report_findings, now_iso
+from xoxss.reports.common import APP_NAME, VERSION, iter_report_findings, iter_report_leads, now_iso
 
 if TYPE_CHECKING:
     from xoxss.scanner import XSSScanner
@@ -161,6 +161,11 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "blind_markers": scanner.blind_markers,
         "findings": [finding.to_dict() for finding in iter_report_findings(scanner)],
         "findings_total": len(getattr(scanner, "findings", []) or []),
+        # Unverified low-confidence candidates, kept apart from findings so
+        # consumers never mistake inert reflections / static pattern hits for
+        # actionable vulnerabilities.
+        "leads": [finding.to_dict() for finding in iter_report_leads(scanner)],
+        "leads_total": len(getattr(scanner, "leads", []) or []),
         "min_confidence": getattr(getattr(scanner, "args", None), "min_confidence", None),
         "transformation_observations": scanner.mutation_findings[:1000],
         "planner": {

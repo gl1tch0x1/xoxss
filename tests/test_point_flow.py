@@ -203,16 +203,20 @@ def test_report_reflections_is_the_only_way_an_inert_reflection_is_reported(
 ) -> None:
     default_engine = _Engine(monkeypatch, _reflect_escaped, "--no-dangling-markup")
     assert default_engine.run() == []
+    assert default_engine.scanner.leads == []
 
     opt_in = _Engine(
         monkeypatch, _reflect_escaped, "--no-dangling-markup", "--report-reflections"
     )
     findings = opt_in.run()
 
-    assert [finding.kind for finding in findings] == [
+    # The opt-in collects the inert reflection as an unverified lead — it is
+    # reported, but never as a finding.
+    assert findings == []
+    assert [lead.kind for lead in opt_in.scanner.leads] == [
         "Reflected XSS (unconfirmed reflection)"
     ]
-    assert findings[0].confidence == "low"
+    assert opt_in.scanner.leads[0].confidence == "low"
 
 
 def test_stop_event_prevents_corpus_requests(monkeypatch: Any) -> None:

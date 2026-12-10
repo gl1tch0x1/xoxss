@@ -161,7 +161,11 @@ def test_extended_surface_analysis_emits_low_confidence_leads(
     reflection_server: str,
     tmp_path: Path,
 ) -> None:
-    """Detector vulns must surface as deduplicated low-confidence leads."""
+    """Detector vulns must surface as deduplicated low-confidence leads.
+
+    Static pattern hits are unverified: they land in ``scanner.leads``, never
+    in the findings list, so they cannot flood finding counts or output.
+    """
     vuln = _FakeVuln(
         severity="high",
         injection_point="template",
@@ -174,9 +178,10 @@ def test_extended_surface_analysis_emits_low_confidence_leads(
     # Duplicate objects exercise the add_finding dedupe path.
     scanner.extended_detectors["template_injection"] = _FakeDetector([vuln, vuln])
 
-    findings = asyncio.run(scanner.run())
+    asyncio.run(scanner.run())
 
-    extended = [f for f in findings if f.source == "extended"]
+    assert not [f for f in scanner.findings if f.source == "extended"]
+    extended = [f for f in scanner.leads if f.source == "extended"]
     assert len(extended) == 1, "identical vulns must dedupe to one lead"
     finding = extended[0]
     assert finding.confidence == "low"
@@ -185,6 +190,7 @@ def test_extended_surface_analysis_emits_low_confidence_leads(
     assert "extended" in finding.tags
     assert finding.confidence_rationale
     assert "severity=high" in finding.detail
+    assert scanner.stats.leads == len(scanner.leads) >= 1
 
 
 def test_extended_analysis_can_be_disabled(
@@ -399,7 +405,7 @@ def test_confirm_in_browser_relabels_persisted_post_as_stored(
 
 
 def test_min_confidence_filters_report_findings(tmp_path: Path) -> None:
-    """The report floor hides low leads but never drops them from collection."""
+    """The report floor hides mediums; lows are leads, never findings."""
     from xoxss.core.finding import Finding
 
     config = _extended_config("http://127.0.0.1:9/", tmp_path, min_confidence="high")
@@ -419,7 +425,9 @@ def test_min_confidence_filters_report_findings(tmp_path: Path) -> None:
             )
         )
 
-    assert len(scanner.findings) == 4
+    # Low-confidence candidates route to leads; medium+ stay findings.
+    assert len(scanner.findings) == 3
+    assert [lead.confidence for lead in scanner.leads] == ["low"]
     reported = scanner.report_findings
     assert {f.confidence for f in reported} == {"high", "confirmed"}
 
@@ -447,7 +455,9 @@ def test_min_confidence_unset_returns_everything(tmp_path: Path) -> None:
             source="test",
         )
     )
+    # Unset floor: every finding is reported; the low candidate is a lead.
     assert scanner.report_findings == scanner.findings
+    assert [lead.confidence for lead in scanner.leads] == ["low"]
 
 
 # -- mXSS / DOM-clobbering payload delivery ------------------------------------

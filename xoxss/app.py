@@ -65,6 +65,12 @@ def _parse_args(
             _ui.disable()
     parser = build_parser()
     args = parser.parse_args(argv)
+    # ``--no-color=true`` / programmatic namespaces bypass the raw-token
+    # check above; honour the parsed dest as well.
+    if getattr(args, "no_color", False):
+        bcolors.disable()
+        if _ui is not None:
+            _ui.disable()
     if getattr(args, "config", None):
         load_dotenv(args.config, override=True)
     # ``--fail-on-findings`` predates ``--fail-on`` and is its "any" shorthand.
@@ -165,7 +171,7 @@ def _apply_god_mode(
         f"{args.max_payloads} payloads per point, {args.threads} workers x {args.concurrency} requests, "
         f"header-injection {args.header_injection_limit}/{args.header_injection_budget} probes, "
         f"fuzz budget {getattr(args, 'fuzz_budget', 0)}, "
-        f"AI {'on (key found)' if getattr(args, 'ai', False) else 'off (no key)'}, "
+        f"AI {'on (key found)' if getattr(args, 'ai', False) else ('unavailable (module import failed)' if not getattr(_scanner, 'HAS_AI', True) else 'off (no key)')}, "
         f"browser {'off (HTTP-only)' if args.no_browser else args.browser}, "
         f"OOB {'interactsh' if getattr(args, 'interactsh', None) else ('blind callback' if args.blind else 'off')}",
     )
