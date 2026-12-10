@@ -213,7 +213,7 @@ class PassiveURLCollector:
         for attempt in range(2):
             try:
                 response = await asyncio.wait_for(
-                    self.http.get(url, allow_redirects=True), timeout=self.timeout
+                    self.http.get(url, allow_redirects=True, scope_exempt=True), timeout=self.timeout
                 )
             except asyncio.TimeoutError:
                 if attempt == 0:

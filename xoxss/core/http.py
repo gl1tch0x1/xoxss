@@ -132,12 +132,18 @@ class _WireCharge:
     hops and retry attempts inside ``_follow_redirects`` /
     ``_curl_follow_redirects`` — is charged through this context so
     ``--max-requests`` counts actual HTTP exchanges, not logical calls.
+
+    ``scope_exempt`` marks passive-recon API fetches (crt.sh, Wayback, …):
+    they are infrastructure lookups, not target traffic, so the target
+    scope guard does not apply to them or their redirect hops (budget
+    charging and credential pinning still do).
     """
 
     point_key: str = ""
     test_id: str = ""
     confirmation: bool = False
     first_pending: bool = True
+    scope_exempt: bool = False
 
 
 class HttpEngine:
@@ -443,6 +449,7 @@ class HttpEngine:
         test_id: str = "",
         point_key: str = "",
         confirmation: bool = False,
+        scope_exempt: bool = False,
     ) -> HttpResponse:
         return await self.request(
             "GET",
@@ -453,6 +460,7 @@ class HttpEngine:
             test_id=test_id,
             point_key=point_key,
             confirmation=confirmation,
+            scope_exempt=scope_exempt,
         )
 
     async def post(
@@ -466,6 +474,7 @@ class HttpEngine:
         test_id: str = "",
         point_key: str = "",
         confirmation: bool = False,
+        scope_exempt: bool = False,
     ) -> HttpResponse:
         return await self.request(
             "POST",
@@ -477,6 +486,7 @@ class HttpEngine:
             test_id=test_id,
             point_key=point_key,
             confirmation=confirmation,
+            scope_exempt=scope_exempt,
         )
 
     async def request(
@@ -492,8 +502,13 @@ class HttpEngine:
         test_id: str = "",
         point_key: str = "",
         confirmation: bool = False,
+        scope_exempt: bool = False,
     ) -> HttpResponse:
-        if self.redirect_scope is not None and not self.redirect_scope(url):
+        if (
+            not scope_exempt
+            and self.redirect_scope is not None
+            and not self.redirect_scope(url)
+        ):
             self.stats.errors += 1
             return HttpResponse(url=url, error="request target is outside the configured scan scope")
         if self.session is None:
@@ -523,7 +538,19 @@ class HttpEngine:
                 self.stats.errors += 1
                 return HttpResponse(url=url, error="request budget exhausted")
             wire_charge = _WireCharge(
-                point_key=point_key, test_id=test_id, confirmation=confirmation
+                point_key=point_key,
+                test_id=test_id,
+                confirmation=confirmation,
+                scope_exempt=scope_exempt,
+            )
+        elif scope_exempt:
+            # No budget to charge, but redirect hops must still inherit the
+            # exemption for the duration of this call.
+            wire_charge = _WireCharge(
+                point_key=point_key,
+                test_id=test_id,
+                confirmation=confirmation,
+                scope_exempt=True,
             )
 
         if self.transport == "curl":
@@ -761,7 +788,9 @@ class HttpEngine:
             if not (allow_redirects and is_redirect):
                 break
             next_url = urljoin(str(response.url), location)
-            if not self._redirect_allowed(str(response.url), next_url):
+            if not (
+                wire_charge is not None and wire_charge.scope_exempt
+            ) and not self._redirect_allowed(str(response.url), next_url):
                 self.stats.redirects_blocked += 1
                 result = HttpResponse(
                     url=str(response.url),
@@ -1152,7 +1181,9 @@ class HttpEngine:
                 break
             response_url = str(getattr(response, "url", current_url) or current_url)
             next_url = urljoin(response_url, location)
-            if not self._redirect_allowed(response_url, next_url):
+            if not (
+                wire_charge is not None and wire_charge.scope_exempt
+            ) and not self._redirect_allowed(response_url, next_url):
                 self.stats.redirects_blocked += 1
                 self._close_curl_response(response)
                 return HttpResponse(

@@ -508,3 +508,35 @@ def test_curl_budget_denies_second_hop() -> None:
     assert result.error == "request budget exhausted"
     assert ledger.state.requests == 1
     assert len(session.calls) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Scope exemption for passive-recon API fetches (regression: crt.sh/Wayback
+# lookups were rejected as "outside the configured scan scope")
+# --------------------------------------------------------------------------- #
+
+
+def test_scope_blocks_target_traffic_by_default(fixture_server: FixtureServer) -> None:
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/ok"))
+
+    result, _ = run_case(scenario, redirect_scope=lambda url: "127.0.0.1" not in url)
+    assert result.error == "request target is outside the configured scan scope"
+
+
+def test_scope_exempt_allows_passive_api_fetch(fixture_server: FixtureServer) -> None:
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/ok"), scope_exempt=True)
+
+    result, _ = run_case(scenario, redirect_scope=lambda url: "127.0.0.1" not in url)
+    assert result.status == 200
+    assert result.text == "ok"
+
+
+def test_scope_exempt_allows_redirect_hops(fixture_server: FixtureServer) -> None:
+    async def scenario(engine: HttpEngine) -> HttpResponse:
+        return await engine.get(fixture_server.url("/redirect"), scope_exempt=True)
+
+    result, stats = run_case(scenario, redirect_scope=lambda url: False)
+    assert result.status == 200
+    assert stats.requests == 2

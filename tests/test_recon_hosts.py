@@ -36,9 +36,11 @@ class FakeHttp:
     def __init__(self, handler: Any) -> None:
         self.handler = handler
         self.calls: List[str] = []
+        self.kwargs_calls: List[Dict[str, Any]] = []
 
-    async def get(self, url: str, **_kwargs: Any) -> FakeResponse:
+    async def get(self, url: str, **kwargs: Any) -> FakeResponse:
         self.calls.append(url)
+        self.kwargs_calls.append(kwargs)
         return self.handler(url)
 
 
@@ -74,6 +76,11 @@ def test_passive_http_error_status_surfaces_as_source_error() -> None:
     report = run(collector.collect("example.test"))
     assert report.urls == []
     assert any("401" in error for error in report.errors)
+    # Passive-API fetches are infrastructure lookups, not target traffic:
+    # they must bypass the target-scope guard on the shared engine.
+    assert http.kwargs_calls and all(
+        kwargs.get("scope_exempt") is True for kwargs in http.kwargs_calls
+    )
 
 
 def test_passive_transient_503_is_retried_once() -> None:
@@ -109,6 +116,9 @@ def test_subdomain_http_error_status_surfaces_as_source_error() -> None:
     report = run(finder.enumerate("example.test", resolve=False))
     assert report.hosts == []
     assert any("429" in error for error in report.errors)
+    assert http.kwargs_calls and all(
+        kwargs.get("scope_exempt") is True for kwargs in http.kwargs_calls
+    )
 
 
 def test_subdomain_transient_502_from_crtsh_is_retried() -> None:

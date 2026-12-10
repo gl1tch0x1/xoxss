@@ -33,6 +33,7 @@ class HttpLike(Protocol):  # pragma: no cover - structural typing
         headers: Optional[Dict[str, str]] = None,
         allow_redirects: bool = True,
         cache: bool = False,
+        scope_exempt: bool = False,
     ) -> Any: ...
 
 
