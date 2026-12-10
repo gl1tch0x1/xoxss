@@ -78,7 +78,7 @@ class FakeScanner:
             crawl_depth=2,
             fuzz_budget=50,
             fuzz_targets=1,
-            fuzz_words=1,
+            fuzz_words=100,
             fuzz_param_targets=1,
             fuzz_param_limit=1,
         )

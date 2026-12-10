@@ -181,7 +181,7 @@ def build_parser(
         "(default: on; --no-discover disables)",
     )
     crawl.add_argument("--discover-paths", action="store_true", help="probe common endpoint paths")
-    crawl.add_argument("--endpoint-wordlist", help="extra endpoint paths to probe, one per line")
+    crawl.add_argument("--endpoint-wordlist", help="extra endpoint paths to probe, one per line (prepended; local SecLists installs and the bundled wordlist fill the rest)")
     crawl.add_argument("--js-files", type=int, default=25, help="maximum JavaScript files parsed per scan (default: 25)")
     crawl.add_argument(
         "--fuzz-params",
@@ -232,6 +232,12 @@ def build_parser(
         "--fuzz-paths",
         action="store_true",
         help="brute-force common paths with the internal soft-404-aware fuzzer",
+    )
+    crawl.add_argument(
+        "--fuzz-hosts",
+        type=int,
+        default=4,
+        help="hosts to path-fuzz after subdomain enumeration: target, apex and top-ranked discovered subdomains (default: 4)",
     )
     crawl.add_argument(
         "--fuzz",

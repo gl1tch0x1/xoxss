@@ -125,7 +125,8 @@ def apply_god_preset(
     args.fuzz_recursive = True
     enable("fuzz_params")
     bump("fuzz_targets", 24, "--fuzz-targets")
-    bump("fuzz_words", 300, "--fuzz-words")
+    bump("fuzz_words", 800, "--fuzz-words")
+    bump("fuzz_hosts", 8, "--fuzz-hosts")
     bump("fuzz_param_limit", 40, "--fuzz-param-limit")
     bump("fuzz_budget", 1500, "--fuzz-budget")
     bump("fuzz_param_targets", 40, "--fuzz-param-targets")

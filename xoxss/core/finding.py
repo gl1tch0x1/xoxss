@@ -325,6 +325,7 @@ class ScanStats:
     subdomains: int = 0
     passive_urls: int = 0
     fuzzed_paths: int = 0
+    fuzz_probed: int = 0
     discovered_params: int = 0
     ast_flows: int = 0
     oob_registered: int = 0

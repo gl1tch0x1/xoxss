@@ -135,6 +135,7 @@ class ScanConfig:
     fuzz_paths: bool = False
     fuzz: Optional[bool] = None
     fuzz_targets: int = 8
+    fuzz_hosts: int = 4
     fuzz_words: int = 100
     fuzz_budget: int = 400
     fuzz_param_targets: int = 25
@@ -357,6 +358,7 @@ class ScanConfig:
             "browser_workers": self.browser_workers,
             "timeout": self.timeout,
             "fuzz_targets": self.fuzz_targets,
+            "fuzz_hosts": self.fuzz_hosts,
             "fuzz_words": self.fuzz_words,
             "fuzz_budget": self.fuzz_budget,
             "fuzz_param_targets": self.fuzz_param_targets,

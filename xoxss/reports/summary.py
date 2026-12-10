@@ -119,6 +119,7 @@ class SummaryMixin:
             ("Subdomains", str(stats.subdomains)),
             ("Passive URLs", str(stats.passive_urls)),
             ("Fuzz hits / params", f"{stats.fuzzed_paths} / {stats.discovered_params}"),
+            ("Fuzz probes", str(getattr(stats, "fuzz_probed", 0))),
             ("JS files / secrets", f"{stats.js_files} / {stats.js_exposures}"),
             (
                 "Access bypasses",

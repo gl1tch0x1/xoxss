@@ -133,6 +133,106 @@ def test_probes_are_never_sent_twice() -> None:
     assert len(probes) == len(set(probes))
 
 
+def test_bundled_wordlist_is_substantial_and_deduplicated() -> None:
+    from xoxss.scan.fuzzer import bundled_wordlist_path, load_wordlist
+
+    path = bundled_wordlist_path()
+    assert path is not None and path.is_file()
+    lines = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert len(lines) >= 1000
+    assert len(set(lines)) == len(lines)
+    for expected in (
+        "robots.txt",
+        ".env",
+        "swagger-ui.html",
+        "actuator/env",
+        ".git/config",
+        "wp-login.php",
+        "openapi.json",
+        "graphql",
+    ):
+        assert expected in lines
+    merged = load_wordlist(None, [], limit=5000)
+    assert merged[: len(lines)] == lines
+
+
+def test_local_seclists_install_outranks_bundled_wordlist(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from xoxss.scan.fuzzer import load_wordlist, wordlist_source_label
+
+    content_dir = tmp_path / "Discovery" / "Web-Content"
+    content_dir.mkdir(parents=True)
+    (content_dir / "common.txt").write_text(
+        "my-secret-path\nrobots.txt\n# comment\n\nmy-secret-path\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("XOXSS_SECLIST_DIR", str(tmp_path))
+
+    merged = load_wordlist(None, [], limit=5000)
+    assert merged[0] == "my-secret-path"
+    assert merged[1] == "robots.txt"
+    assert merged.count("my-secret-path") == 1
+    assert "SecLists" in wordlist_source_label()
+
+
+def test_probe_limit_truncates_expanded_paths_bare_first() -> None:
+    fuzzer = DirFuzzer(
+        FakeHttp(lambda url: FakeResponse(404, "no", url)),
+        FakeConsole(),
+        extensions=(".php",),
+        limit=10,
+        probe_limit=15,
+    )
+    assert len(fuzzer.words) == 15
+    # Bare words come first (top-10 bundled entries), then .php variants.
+    assert fuzzer.words[0] == "robots.txt"
+    assert fuzzer.words[10] == "robots.txt.php"
+
+
+def test_bot_wall_challenge_yields_diagnosable_zero() -> None:
+    """A 200-status bot wall must be explainable, not a silent clean zero."""
+
+    def handler(url: str) -> FakeResponse:
+        return FakeResponse(200, "<html>Checking your browser... challenge</html>", url)
+
+    fuzzer = DirFuzzer(FakeHttp(handler), FakeConsole(), concurrency=4)
+    fuzzer.words = ["admin", "login", "robots.txt"]
+    assert run(fuzzer.discover("https://target.test")) == []
+    assert fuzzer.baseline_status == 200
+    assert fuzzer.stats["probed"] == 3
+    assert fuzzer.stats["soft404_filtered"] == 3
+    assert fuzzer.stats["status_counts"][200] == 3
+    assert "filtered as soft-404/challenge" in fuzzer.summary()
+
+
+def test_fuzz_host_origins_rank_target_apex_and_dev_hosts() -> None:
+    from xoxss.scan.recon_ops import _fuzz_host_origins
+
+    origins = _fuzz_host_origins(
+        "https://www.example.com/",
+        ["cdn.example.com", "api.example.com", "mail.example.com", "admin.example.com"],
+        lambda url: True,
+        cap=4,
+    )
+    assert origins == [
+        "https://www.example.com/",
+        "https://example.com/",
+        "https://admin.example.com/",
+        "https://api.example.com/",
+    ]
+    scoped = _fuzz_host_origins(
+        "https://www.example.com/",
+        ["api.example.com"],
+        lambda url: "api." not in url,
+        cap=4,
+    )
+    assert "https://api.example.com/" not in scoped
+
+
 def test_errors_are_ignored_without_stopping_the_run() -> None:
     def handler(url: str) -> FakeResponse:
         if url.endswith("/broken"):

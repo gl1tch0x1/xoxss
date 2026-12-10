@@ -10,7 +10,7 @@ exposes the core scanner.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Sequence, Set
+from typing import Any, Dict, List, Sequence, Set, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from xoxss.core.scope import looks_like_dangerous, normalize_url
@@ -39,6 +39,118 @@ try:
 except Exception:  # pragma: no cover - partial install degradation
     HAS_PARAM_AUDIT = False
     ParameterHarvester = None  # type: ignore[assignment]
+
+# Extension variants probed by recon path fuzzing when the operator did not
+# pass --fuzz-extensions.  Bare paths always come first (extension-major
+# expansion), so this ordering is the priority order for truncated budgets.
+RECON_FUZZ_EXTENSIONS = (
+    "",
+    ".php",
+    ".json",
+    ".txt",
+    ".xml",
+    ".html",
+    ".bak",
+    ".old",
+    ".zip",
+    ".sql",
+    ".env",
+    ".log",
+    ".js",
+    ".map",
+    ".asp",
+    ".aspx",
+    ".jsp",
+    ".yaml",
+    ".yml",
+)
+
+# Subdomain-name keywords that make a host worth path-fuzzing first after
+# enumeration: developer/ops surfaces tend to expose more than marketing or
+# static-asset hosts.
+_FUZZ_HOST_KEYWORDS: Tuple[Tuple[str, int], ...] = (
+    ("admin", 5),
+    ("api", 5),
+    ("auth", 4),
+    ("login", 4),
+    ("sso", 4),
+    ("gateway", 4),
+    ("internal", 4),
+    ("dev", 4),
+    ("staging", 4),
+    ("stage", 4),
+    ("dashboard", 3),
+    ("manage", 3),
+    ("beta", 3),
+    ("test", 3),
+    ("uat", 3),
+    ("qa", 3),
+    ("sandbox", 3),
+    ("portal", 2),
+    ("app", 2),
+    ("shop", 2),
+    ("store", 2),
+    ("account", 2),
+    ("cdn", 1),
+    ("static", 1),
+    ("assets", 1),
+    ("media", 1),
+    ("img", 1),
+    ("images", 1),
+)
+
+
+def _fuzz_host_score(hostname: str) -> int:
+    labels = hostname.lower().split(".")
+    score = 0
+    for keyword, weight in _FUZZ_HOST_KEYWORDS:
+        if any(keyword == label or keyword in label for label in labels[:-2] if label):
+            score += weight
+    return score
+
+
+def _fuzz_host_origins(
+    target: str,
+    subdomains: Sequence[str],
+    in_scope: Any,
+    cap: int = 4,
+) -> List[str]:
+    """Origins worth path-fuzzing: target, apex, then best discovered hosts.
+
+    Scope is authoritative — every origin must pass ``in_scope``.  Discovered
+    subdomains are ranked by name keywords (api/admin/dev/… first) so a long
+    enumeration list does not dilute the shared probe budget.
+    """
+    from urllib.parse import urlsplit as _urlsplit
+
+    parts = _urlsplit(target)
+    scheme = parts.scheme or "https"
+    host = (parts.hostname or "").lower()
+    origins: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(origin_host: str) -> None:
+        if not origin_host or len(origins) >= max(1, cap):
+            return
+        origin = urlunsplit((scheme, origin_host, "/", "", ""))
+        if origin in seen or not in_scope(origin):
+            return
+        seen.add(origin)
+        origins.append(origin)
+
+    _add(parts.netloc.lower())
+    apex = root_domain(host) if root_domain else ""
+    if apex and apex.lower() != host:
+        _add(apex.lower())
+    ranked = sorted(
+        {(name or "").lower().strip("[]") for name in subdomains if name},
+        key=lambda name: (-_fuzz_host_score(name), name),
+    )
+    for name in ranked:
+        _add(name)
+        if len(origins) >= max(1, cap):
+            break
+    return origins
 
 
 class ReconMixin:
@@ -186,6 +298,12 @@ class ReconMixin:
                 self.console.ok(
                     f"OpenAPI discovery complete: {len(operations)} operation(s) discovered"
                 )
+            else:
+                self.console.info(
+                    "OpenAPI discovery complete: 0 operation(s) discovered "
+                    "(no parseable OpenAPI/Swagger document at common locations)",
+                    important=False,
+                )
             return [operation.url for operation in operations]
         except asyncio.CancelledError:
             raise
@@ -197,39 +315,102 @@ class ReconMixin:
         self.console.rule("path fuzzing")
         try:
             assert DirFuzzer is not None
+            hosts = _fuzz_host_origins(
+                self.target,
+                list(getattr(self, "subdomains", []) or []),
+                self.scope.in_scope,
+                cap=max(1, int(getattr(self.args, "fuzz_hosts", 4) or 1)),
+            )
+            # Probe budget is shared across hosts so multi-host fuzzing stays
+            # bounded; the target host is probed first with an equal share.
+            budget = max(600, int(getattr(self.args, "fuzz_budget", 400) or 400))
             fuzzer = DirFuzzer(
                 self.http,
                 self.console,
                 wordlist=getattr(self.args, "endpoint_wordlist", None),
-                extensions=tuple(getattr(self.args, "fuzz_extensions", None) or ("",)),
+                extensions=tuple(
+                    getattr(self.args, "fuzz_extensions", None) or RECON_FUZZ_EXTENSIONS
+                ),
                 concurrency=min(10, max(1, self.args.concurrency)),
-                limit=min(500, max(50, self.args.max_urls)),
+                limit=1500,
+                probe_limit=budget,
                 timeout=max(5.0, self.args.timeout),
             )
-            fuzz_results = await fuzzer.discover(
-                self.target,
-                recursive=bool(getattr(self.args, "fuzz_recursive", False)),
-                max_depth=max(1, int(getattr(self.args, "crawl_depth", 3) or 3)),
-            )
+            fuzz_results: List[Any] = []
+            remaining = budget
+            for index, origin in enumerate(hosts):
+                if remaining <= 0:
+                    break
+                hosts_left = len(hosts) - index
+                share = max(1, -(-remaining // hosts_left))
+                hits = await fuzzer.discover(
+                    origin,
+                    recursive=bool(getattr(self.args, "fuzz_recursive", False)),
+                    max_depth=max(1, int(getattr(self.args, "crawl_depth", 3) or 3)),
+                    probe_limit=share,
+                )
+                probed_now = int(fuzzer.stats.get("probed", 0) or 0)
+                remaining = max(0, budget - probed_now)
+                fuzz_results.extend(hits)
             self.stats.fuzzed_paths = len(fuzz_results)
+            self.stats.fuzz_probed = int(fuzzer.stats.get("probed", 0) or 0)
             self.state.extra["fuzz_results"] = [
                 item.to_dict() for item in fuzz_results[:2000]
             ]
+            self.state.extra["fuzz_stats"] = {
+                "probed": int(fuzzer.stats.get("probed", 0) or 0),
+                "errors": int(fuzzer.stats.get("errors", 0) or 0),
+                "soft404_filtered": int(fuzzer.stats.get("soft404_filtered", 0) or 0),
+                "status_counts": {
+                    str(status): count
+                    for status, count in sorted(
+                        (fuzzer.stats.get("status_counts") or {}).items()
+                    )
+                },
+                "baseline_status": int(getattr(fuzzer, "baseline_status", 0) or 0),
+                "hosts": hosts,
+                "wordlist_source": fuzzer.wordlist_source,
+            }
             for fuzz_result in fuzz_results:
                 self._record_endpoint(fuzz_result.url, "fuzz")
-            if (
-                not fuzz_results
-                and int(getattr(fuzzer, "baseline_status", 0) or 0) in (401, 403, 429)
-            ):
+            probed = int(fuzzer.stats.get("probed", 0) or 0)
+            filtered = int(fuzzer.stats.get("soft404_filtered", 0) or 0)
+            errors = int(fuzzer.stats.get("errors", 0) or 0)
+            baseline_status = int(getattr(fuzzer, "baseline_status", 0) or 0)
+            host_note = f" on {len(hosts)} host(s)" if len(hosts) > 1 else ""
+            source_note = f"wordlist: {fuzzer.wordlist_source}"
+            if fuzz_results:
+                self.console.ok(
+                    f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered "
+                    f"(probed {probed}{host_note}; {source_note})"
+                )
+            elif baseline_status in (401, 403, 429):
                 self.console.warn(
                     f"Path fuzzing indistinguishable: calibration and probe paths all "
-                    f"returned HTTP {fuzzer.baseline_status} (target appears WAF-blocked); "
-                    f"0 paths is not evidence that nothing exists",
+                    f"returned HTTP {baseline_status} (target appears WAF-blocked); "
+                    f"0 paths is not evidence that nothing exists ({fuzzer.summary()})",
+                    important=False,
+                )
+            elif probed and filtered >= max(1, int(probed * 0.9)):
+                self.console.warn(
+                    f"Path fuzzing found 0 paths: every probed path returned the "
+                    f"same response as the calibration path (catch-all soft-404 or "
+                    f"bot-wall challenge page, baseline HTTP {baseline_status}); "
+                    f"real paths cannot be distinguished - 0 is not evidence that "
+                    f"nothing exists ({fuzzer.summary()})",
+                    important=False,
+                )
+            elif probed and errors >= max(1, int(probed * 0.9)):
+                self.console.warn(
+                    f"Path fuzzing found 0 paths: all {probed} probes failed "
+                    f"(connection errors/timeouts); the target may be dropping "
+                    f"scanner traffic ({fuzzer.summary()})",
                     important=False,
                 )
             else:
                 self.console.ok(
-                    f"Path fuzzing complete: {len(fuzz_results)} path(s) discovered"
+                    f"Path fuzzing complete: 0 path(s) discovered "
+                    f"(probed {probed}{host_note}; {source_note}; {fuzzer.summary()})"
                 )
             return [fuzz_result.url for fuzz_result in fuzz_results]
         except asyncio.CancelledError:

@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import random
 import re
 import string
+from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -374,37 +377,135 @@ class DiscoveredParameter:
         return f"{self.method}|{self.url}|{self.name}"
 
 
+# SecLists installs are honoured automatically when present: the operator's
+# own wordlist corpus outranks the bundled list.  Roots can be pointed at via
+# XOXSS_SECLIST_DIR / XOXSS_WORDLIST_DIR; the well-known install locations of
+# SecLists (and dirsearch-style layouts) are probed in order.
+SECLIST_RELATIVE_FILES: Tuple[str, ...] = (
+    "Discovery/Web-Content/common.txt",
+    "Discovery/Web-Content/raft-small-words.txt",
+    "Discovery/Web-Content/quickhits.txt",
+    "Discovery/Web-Content/DirList-2.3-small.txt",
+    "Discovery/Web-Content/top-passwords-shortlist.txt",
+    "common.txt",
+    "raft-small-words.txt",
+)
+
+SECLIST_ENV_VARS: Tuple[str, ...] = ("XOXSS_SECLIST_DIR", "XOXSS_WORDLIST_DIR")
+
+
+def _seclist_roots() -> List[Path]:
+    roots: List[Path] = []
+    for env_name in SECLIST_ENV_VARS:
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            roots.append(Path(value).expanduser())
+    home = Path.home()
+    roots.extend(
+        [
+            home / "SecLists",
+            home / "seclists",
+            Path("/opt/SecLists"),
+            Path("/usr/share/seclists"),
+            Path("/usr/share/wordlists/seclists"),
+            Path("/usr/share/wordlists"),
+            Path("C:/SecLists"),
+            Path("C:/tools/SecLists"),
+        ]
+    )
+    return roots
+
+
+def find_seclists_wordlists() -> List[Path]:
+    """Existing SecLists wordlist files under any known install root."""
+    found: List[Path] = []
+    seen: Set[Path] = set()
+    for root in _seclist_roots():
+        for relative in SECLIST_RELATIVE_FILES:
+            candidate = root / relative
+            try:
+                if candidate.is_file() and candidate not in seen:
+                    seen.add(candidate)
+                    found.append(candidate)
+            except OSError:
+                continue
+    return found
+
+
+def bundled_wordlist_path() -> Optional[Path]:
+    candidate = Path(__file__).resolve().parents[1] / "data" / "path_wordlist.txt"
+    return candidate if candidate.is_file() else None
+
+
+def wordlist_source_label(explicit: Optional[str] = None) -> str:
+    """Human-readable origin of the merged path wordlist (for run logs)."""
+    if explicit:
+        return f"custom ({explicit}) + bundled/SecLists fallback"
+    seclists = find_seclists_wordlists()
+    if seclists:
+        names = ", ".join(path.name for path in seclists[:3])
+        suffix = f" +{len(seclists) - 3} more" if len(seclists) > 3 else ""
+        return f"SecLists ({names}{suffix}) + bundled fallback"
+    if bundled_wordlist_path() is not None:
+        return "bundled path_wordlist.txt"
+    return "built-in DIR_WORDS"
+
+
+def _read_word_file(
+    path: Any, words: List[str], seen: Set[str], limit: int
+) -> None:
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                word = line.strip()
+                if not word or word.startswith("#"):
+                    continue
+                if word not in seen:
+                    seen.add(word)
+                    words.append(word)
+                if len(words) >= limit:
+                    break
+    except OSError:
+        pass
+
+
 def load_wordlist(path: Optional[str], fallback: Sequence[str], limit: int = 5000) -> List[str]:
+    """Merge wordlist sources in priority order, deduplicated, capped.
+
+    Order: explicit file (``--endpoint-wordlist``) → local SecLists installs →
+    the bundled ``data/path_wordlist.txt`` → the built-in fallback sequence.
+    """
     words: List[str] = []
     seen: Set[str] = set()
     if path:
-        try:
-            with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
-                for line in handle:
-                    word = line.strip()
-                    if not word or word.startswith("#"):
-                        continue
-                    if word not in seen:
-                        seen.add(word)
-                        words.append(word)
-                    if len(words) >= limit:
-                        break
-        except OSError:
-            pass
+        _read_word_file(path, words, seen, limit)
+    if len(words) < limit:
+        for candidate in find_seclists_wordlists():
+            _read_word_file(candidate, words, seen, limit)
+            if len(words) >= limit:
+                break
+    bundled = bundled_wordlist_path()
+    if bundled is not None and len(words) < limit:
+        _read_word_file(bundled, words, seen, limit)
     for word in fallback:
+        if len(words) >= limit:
+            break
         if word and word not in seen:
             seen.add(word)
             words.append(word)
-        if len(words) >= limit:
-            break
     return words
 
 
-def expand_paths(words: Iterable[str], extensions: Sequence[str] = FUZZ_EXTENSIONS) -> List[str]:
+def expand_paths(
+    words: Iterable[str],
+    extensions: Sequence[str] = FUZZ_EXTENSIONS,
+    limit: Optional[int] = None,
+) -> List[str]:
     # Extension-major ordering: every word's bare path is emitted first, then
     # one pass per extension.  With a truncated candidate budget this guarantees
     # broad word coverage plus the high-value extensions instead of exhausting
-    # the budget on extension variants of only the first few words.
+    # the budget on extension variants of only the first few words.  ``limit``
+    # stops generation early so huge word x extension products stay cheap.
     cleaned: List[str] = []
     seen_words: Set[str] = set()
     for word in words:
@@ -416,19 +517,21 @@ def expand_paths(words: Iterable[str], extensions: Sequence[str] = FUZZ_EXTENSIO
     paths: List[str] = []
     seen: Set[str] = set()
 
-    def _emit(candidate: str) -> None:
+    def _emit(candidate: str) -> bool:
         if candidate and candidate not in seen:
             seen.add(candidate)
             paths.append(candidate)
+        return limit is None or len(paths) < limit
 
     for word in cleaned:
-        _emit(word)
+        if not _emit(word):
+            return paths
     for ext in extensions:
         if not ext:
             continue
         for word in cleaned:
-            if not word.endswith(ext):
-                _emit(word + ext)
+            if not word.endswith(ext) and not _emit(word + ext):
+                return paths
     return paths
 
 
@@ -447,7 +550,14 @@ def _soft_404_signature(status: int, body: str) -> Tuple[int, int, str]:
 
 
 class DirFuzzer:
-    """Small, safe content-discovery engine."""
+    """Small, safe content-discovery engine.
+
+    ``limit`` caps the number of *words* loaded from the merged wordlist
+    sources; ``probe_limit`` caps the expanded probe list (words x
+    extensions, bare-first ordering).  Callers that pass an explicit
+    ``probe_limit`` larger than ``limit`` get extension variants of the
+    loaded words instead of the historical bare-words-only truncation.
+    """
 
     def __init__(
         self,
@@ -458,11 +568,15 @@ class DirFuzzer:
         extensions: Sequence[str] = FUZZ_EXTENSIONS,
         concurrency: int = 10,
         limit: int = 2000,
+        probe_limit: Optional[int] = None,
         timeout: float = 10.0,
     ):
         self.http = http
         self.console = console
-        self.words = expand_paths(load_wordlist(wordlist, DIR_WORDS, limit), extensions)[:limit]
+        effective_probe_limit = max(1, probe_limit) if probe_limit else max(1, limit)
+        loaded_words = load_wordlist(wordlist, DIR_WORDS, max(1, limit))
+        self.words = expand_paths(loaded_words, extensions, limit=effective_probe_limit)
+        self.wordlist_source = wordlist_source_label(wordlist)
         self.concurrency = max(1, concurrency)
         self.timeout = max(3.0, timeout)
         self._baselines: Dict[str, Tuple[int, int, str]] = {}
@@ -470,6 +584,27 @@ class DirFuzzer:
         # is 401/403/429 every probe returns the same block page, so a zero
         # result means "indistinguishable", not "nothing exists".
         self.baseline_status: int = 0
+        # Cumulative probe telemetry for run diagnostics: a zero-hit result
+        # must be explainable (all filtered as soft-404? all errored?).
+        self.stats: Dict[str, Any] = {
+            "probed": 0,
+            "errors": 0,
+            "soft404_filtered": 0,
+            "status_counts": Counter(),
+        }
+
+    def summary(self) -> str:
+        """One-line probe telemetry, e.g. for zero-result diagnosis."""
+        probed = int(self.stats.get("probed", 0) or 0)
+        counts: Counter = self.stats.get("status_counts") or Counter()  # type: ignore[assignment]
+        status_text = ", ".join(
+            f"{status}×{count}" for status, count in sorted(counts.items())
+        ) or "no responses"
+        return (
+            f"probed {probed} path(s) ({status_text}), "
+            f"{int(self.stats.get('soft404_filtered', 0) or 0)} filtered as "
+            f"soft-404/challenge, {int(self.stats.get('errors', 0) or 0)} error(s)"
+        )
 
     async def _baseline(self, origin: str) -> Tuple[int, int, str]:
         if origin not in self._baselines:
@@ -488,15 +623,20 @@ class DirFuzzer:
         return self._baselines[origin]
 
     async def _probe(self, url: str, origin: str, baseline: Tuple[int, int, str]) -> Optional[FuzzResult]:
+        self.stats["probed"] = int(self.stats.get("probed", 0) or 0) + 1
         try:
             response = await asyncio.wait_for(
                 self.http.get(url, allow_redirects=False, cache=False), timeout=self.timeout
             )
         except Exception:
+            self.stats["errors"] = int(self.stats.get("errors", 0) or 0) + 1
             return None
         if getattr(response, "error", None):
+            self.stats["errors"] = int(self.stats.get("errors", 0) or 0) + 1
             return None
         status = int(getattr(response, "status", 0) or 0)
+        counts: Counter = self.stats["status_counts"]
+        counts[status] += 1
         if status not in (200, 201, 204, 206, 301, 302, 303, 307, 308, 401, 403, 405):
             return None
         body = getattr(response, "text", "") or ""
@@ -508,6 +648,7 @@ class DirFuzzer:
             signature[2] == baseline[2]
             and abs(signature[1] - baseline[1]) <= length_tolerance
         ):
+            self.stats["soft404_filtered"] = int(self.stats.get("soft404_filtered", 0) or 0) + 1
             return None
         headers = getattr(response, "headers", {}) or {}
         return FuzzResult(
@@ -527,7 +668,9 @@ class DirFuzzer:
         recursive: bool = False,
         max_depth: int = 1,
         base_path: str = "",
+        probe_limit: Optional[int] = None,
     ) -> List[FuzzResult]:
+        words = self.words[:probe_limit] if probe_limit else self.words
         origin = _origin(target)
         baseline = await self._baseline(origin)
         start = origin + "/"
@@ -555,7 +698,7 @@ class DirFuzzer:
                 async with semaphore:
                     return await self._probe(url, origin, baseline)
 
-            group = await asyncio.gather(*(probe(path) for path in self.words), return_exceptions=True)
+            group = await asyncio.gather(*(probe(path) for path in words), return_exceptions=True)
             for item in group:
                 if not isinstance(item, FuzzResult):
                     continue
@@ -692,6 +835,9 @@ __all__ = [
     "DiscoveredParameter",
     "FuzzResult",
     "ParameterMiner",
+    "bundled_wordlist_path",
     "expand_paths",
+    "find_seclists_wordlists",
     "load_wordlist",
+    "wordlist_source_label",
 ]

@@ -105,10 +105,11 @@ async def run_fuzz_phase(scanner: Any, urls: Sequence[str]) -> List[str]:
         new_urls.append(url)
         scanner._record_endpoint(url, "fuzz")
 
+    roots = _directory_roots(candidates, directory_limit)
     scanner.console.rule("fuzz")
     scanner.console.info(
         f"Post-crawl fuzzing: {min(len(candidates), param_targets)} parameter target(s), "
-        f"{min(len(_directory_roots(candidates, directory_limit)), directory_limit)} director(ies)",
+        f"{min(len(roots), directory_limit)} director(ies)",
         important=False,
     )
 
@@ -116,6 +117,11 @@ async def run_fuzz_phase(scanner: Any, urls: Sequence[str]) -> List[str]:
     extensions = tuple(
         getattr(args, "fuzz_extensions", None) or DEFAULT_PHASE_EXTENSIONS
     )
+    # Total probe budget across all roots: hits are capped by ``budget``
+    # below, but probes themselves must also be bounded or a wide crawl turns
+    # into an unbounded brute-force.  Roots are shallow-first and share the
+    # budget sequentially.
+    probe_budget = max(600, budget * 3)
     fuzzer = DirFuzzer(
         scanner.http,
         scanner.console,
@@ -123,19 +129,27 @@ async def run_fuzz_phase(scanner: Any, urls: Sequence[str]) -> List[str]:
         extensions=extensions,
         concurrency=min(10, concurrency),
         limit=word_limit,
+        probe_limit=probe_budget,
         timeout=timeout,
     )
     path_hits = 0
     fuzz_results: List[Any] = []
     try:
-        for root in _directory_roots(candidates, directory_limit):
+        for index, root in enumerate(roots):
             if path_hits >= budget:
                 break
+            probed_so_far = int(fuzzer.stats.get("probed", 0) or 0)
+            remaining_probes = probe_budget - probed_so_far
+            if remaining_probes <= 0:
+                break
+            roots_left = len(roots) - index
+            share = max(1, -(-remaining_probes // roots_left))
             hits = await fuzzer.discover(
                 root,
                 recursive=bool(getattr(args, "fuzz_recursive", False)),
                 max_depth=max(1, int(getattr(args, "crawl_depth", 3) or 3)),
                 base_path=urlsplit(root).path,
+                probe_limit=share,
             )
             for hit in hits:
                 if path_hits >= budget:
@@ -147,13 +161,23 @@ async def run_fuzz_phase(scanner: Any, urls: Sequence[str]) -> List[str]:
         raise
     except Exception as exc:  # pragma: no cover - network dependent
         scanner._record_recon_error("post-crawl path fuzzing", exc)
+    scanner.stats.fuzz_probed = int(
+        getattr(scanner.stats, "fuzz_probed", 0) or 0
+    ) + int(fuzzer.stats.get("probed", 0) or 0)
     if fuzz_results:
         scanner.stats.fuzzed_paths += len(fuzz_results)
         scanner.state.extra["fuzz_results"] = [
             item.to_dict() for item in fuzz_results[:2000]
         ]
         scanner.console.ok(
-            f"Path fuzzing: {len(fuzz_results)} hit(s)", important=False
+            f"Path fuzzing: {len(fuzz_results)} hit(s) ({fuzzer.summary()}; "
+            f"wordlist: {fuzzer.wordlist_source})",
+            important=False,
+        )
+    else:
+        scanner.console.info(
+            f"Path fuzzing: 0 hit(s) ({fuzzer.summary()}; wordlist: {fuzzer.wordlist_source})",
+            important=False,
         )
 
     # -- 2. hidden-parameter mining -------------------------------------------
