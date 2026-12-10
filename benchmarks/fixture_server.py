@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 
 STORED: list[str] = []
+UPLOADS: dict = {}
+OOB_HITS: list = []
 
 
 def json_script(value: str) -> str:
@@ -199,6 +201,83 @@ class Handler(BaseHTTPRequestHandler):
                 "<input name='q' value='hello'><button>Go</button></form>"
                 "</main>"
             )
+        elif parsed.path == "/pp":
+            # Client-side prototype-pollution sink: bracket-notation query
+            # params are parsed into a nested object and deep-merged.
+            self.respond(r"""<main id='out'></main><script>
+              function parseBracket(qs) {
+                const o = {};
+                for (const pair of new URLSearchParams(qs)) {
+                  const parts = pair[0].replace(/]/g, '').split(/\[|\./).filter(Boolean);
+                  let cur = o;
+                  for (let i = 0; i < parts.length - 1; i++) {
+                    cur[parts[i]] = cur[parts[i]] || {};
+                    cur = cur[parts[i]];
+                  }
+                  cur[parts[parts.length - 1]] = pair[1];
+                }
+                return o;
+              }
+              function merge(t, s) {
+                for (const k in s) {
+                  if (s[k] && typeof s[k] === 'object') merge(t[k] = t[k] || {}, s[k]);
+                  else t[k] = s[k];
+                }
+                return t;
+              }
+              const opts = merge({}, parseBracket(location.search.slice(1)));
+              const outEl = document.querySelector('#out');
+              if (opts.html) outEl.innerHTML = opts.html;
+            </script>""")
+        elif parsed.path == "/upload":
+            links = "".join(
+                f"<li><a href='/uploads/{name}'>{name}</a></li>" for name in UPLOADS
+            )
+            self.respond(
+                "<form method='post' enctype='multipart/form-data' action='/upload'>"
+                "<input name='title'><input type='file' name='file'>"
+                "<button>Upload</button></form><ul>" + links + "</ul>"
+            )
+        elif parsed.path.startswith("/uploads/"):
+            name = parsed.path[len("/uploads/"):]
+            entry = UPLOADS.get(name)
+            if entry is None:
+                self.respond("Not found", 404)
+            else:
+                data, declared = entry
+                if name.endswith(".svg"):
+                    ctype = "image/svg+xml"
+                elif name.endswith(".html"):
+                    ctype = "text/html; charset=utf-8"
+                else:
+                    ctype = declared or "text/plain; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        elif parsed.path.rstrip("/") in ("/stored-print", "/stored-print/print"):
+            print_view = "print=1" in parsed.query or parsed.path.rstrip("/").endswith("/print")
+            items = "".join(
+                f"<li>{item if print_view else html.escape(item)}</li>" for item in STORED
+            )
+            self.respond(
+                "<form method='post'><input name='comment'><button>Save</button></form>"
+                f"<ul>{items}</ul>"
+            )
+        elif parsed.path.rstrip("/") == "/blind-store":
+            items = "".join(f"<li>{item}</li>" for item in STORED)
+            self.respond(
+                "<form method='post'><input name='comment'><button>Save</button></form>"
+                f"<ul>{items}</ul>"
+            )
+        elif parsed.path == "/oob-poll":
+            marker = parse_qs(parsed.query, keep_blank_values=True).get("m", [""])[0]
+            if marker:
+                OOB_HITS.append(
+                    {"marker": marker, "raw": f"callback m={marker}", "protocol": "http", "remote-address": "127.0.0.1"}
+                )
+            self.respond(json.dumps({"hits": OOB_HITS}), content_type="application/json")
         elif parsed.path == "/static":
             self.respond("<main>Static text: BENCHMARK_STATIC_TOKEN</main>")
         elif parsed.path == "/dom-query":
@@ -318,8 +397,61 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.respond("Not found", 404)
 
+    def _parse_multipart(self) -> tuple[dict, dict]:
+        """Minimal multipart/form-data parser for the upload fixture."""
+        import re as _re
+
+        fields: dict = {}
+        files: dict = {}
+        ctype = self.headers.get("Content-Type", "")
+        boundary = ""
+        for part in ctype.split(";"):
+            part = part.strip()
+            if part.startswith("boundary="):
+                boundary = part[len("boundary="):].strip('"')
+        try:
+            length = min(1_000_000, max(0, int(self.headers.get("Content-Length", "0"))))
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length) if length else b""
+        if not boundary:
+            return fields, files
+        for chunk in body.split(("--" + boundary).encode()):
+            if b"\r\n\r\n" not in chunk:
+                continue
+            head, _, data = chunk.partition(b"\r\n\r\n")
+            if data.endswith(b"\r\n"):
+                data = data[:-2]
+            head_text = head.decode("utf-8", "replace")
+            name_match = _re.search(r'name="([^"]+)"', head_text)
+            if not name_match:
+                continue
+            filename_match = _re.search(r'filename="([^"]*)"', head_text)
+            if filename_match and filename_match.group(1):
+                ct_match = _re.search(r"Content-Type:\s*([^\r\n]+)", head_text, _re.I)
+                files[name_match.group(1)] = (
+                    filename_match.group(1),
+                    data,
+                    ct_match.group(1).strip() if ct_match else "",
+                )
+            else:
+                fields[name_match.group(1)] = data.decode("utf-8", "replace")
+        return fields, files
+
     def do_POST(self) -> None:
-        if urlsplit(self.path).path != "/stored":
+        path = urlsplit(self.path).path
+        if path == "/upload":
+            _fields, files = self._parse_multipart()
+            for _field, (filename, data, declared) in files.items():
+                safe_name = filename.replace("/", "_").replace("\\", "_")
+                if safe_name:
+                    UPLOADS[safe_name] = (data, declared)
+            links = "".join(
+                f"<li><a href='/uploads/{name}'>{name}</a></li>" for name in UPLOADS
+            )
+            self.respond(f"<p>Uploaded</p><ul>{links}</ul>")
+            return
+        if path.rstrip("/") not in ("/stored", "/stored-print", "/blind-store"):
             self.respond("Not found", 404)
             return
         try:
@@ -332,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond("Bad request", 400)
             return
         self.send_response(303)
-        self.send_header("Location", "/stored")
+        self.send_header("Location", path)
         self.send_header("Content-Length", "0")
         self.end_headers()
 

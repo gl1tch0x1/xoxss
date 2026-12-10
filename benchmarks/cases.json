@@ -39,6 +39,10 @@
     {"id": "dom-postmessage-checked-control", "class": "negative", "context": "origin-checked-postmessage-listener", "url": "/dom-message-checked", "expect": "none", "browser": true, "dom_source_probes": true, "expected": "no-confirmed-xss"},
     {"id": "dom-clobbering", "class": "dom", "source": "reflected HTML (clobber iframe)", "sink": "script.src from window.mGlobals.nuanceLaunchJS", "url": "/clobber?q=hello", "expect": "finding", "browser": true, "expected": "confirmed-or-high"},
     {"id": "csp-jsonp-gadget", "class": "dom", "source": "cb query parameter", "sink": "script element loading same-origin JSONP gadget under script-src 'self'", "url": "/csp-gadget?cb=x", "expect": "finding", "browser": true, "expected": "confirmed-or-high"},
-    {"id": "dom-clipboard-paste", "class": "dom", "source": "clipboard paste event (text/html)", "sink": "innerHTML", "url": "/dom-paste", "expect": "finding", "browser": true, "expected": "confirmed-or-high"}
+    {"id": "dom-clipboard-paste", "class": "dom", "source": "clipboard paste event (text/html)", "sink": "innerHTML", "url": "/dom-paste", "expect": "finding", "browser": true, "expected": "confirmed-or-high"},
+    {"id": "proto-pollution-dom", "class": "dom", "source": "query bracket-notation __proto__", "sink": "deep merge into {}", "url": "/pp", "expect": "finding", "browser": true, "proto_pollution": true, "expected": "confirmed-or-high"},
+    {"id": "file-upload-svg", "class": "stored", "context": "svg-upload-served-inline", "url": "/upload", "expect": "finding", "browser": true, "expected": "confirmed-or-high"},
+    {"id": "stored-print-view", "class": "stored", "context": "print-renderer-stored-comment", "url": "/stored-print", "expect": "finding", "browser": true, "stored": true, "expected": "confirmed-or-high"},
+    {"id": "blind-oob", "class": "stored", "context": "blind-stored-callback", "url": "/blind-store", "expect": "finding", "browser": true, "stored": true, "oob_poll": true, "expected": "confirmed-or-high"}
   ]
 }

@@ -42,6 +42,10 @@
     "dom-postmessage-checked-control": {"expected": "none", "classification": "not-vulnerable", "rationale": "The message listener rejects any origin other than its own, so a cross-origin payload cannot reach the innerHTML sink."},
     "dom-clobbering": {"expected": "finding", "classification": "vulnerable", "rationale": "The page loads a script from window.mGlobals.nuanceLaunchJS, a read-but-never-assigned global an attacker can clobber with named elements."},
     "csp-jsonp-gadget": {"expected": "finding", "classification": "vulnerable", "rationale": "script-src 'self' is bypassed by a same-origin JSONP endpoint that reflects the callback parameter into a JavaScript response the page loads as a script."},
-    "dom-clipboard-paste": {"expected": "finding", "classification": "vulnerable", "rationale": "The paste handler writes clipboardData text/html directly to innerHTML without sanitization."}
+    "dom-clipboard-paste": {"expected": "finding", "classification": "vulnerable", "rationale": "The paste handler writes clipboardData text/html directly to innerHTML without sanitization."},
+    "proto-pollution-dom": {"expected": "finding", "classification": "vulnerable", "rationale": "Bracket-notation query parameters are deep-merged into a fresh object, allowing __proto__ pollution verified on a fresh object."},
+    "file-upload-svg": {"expected": "finding", "classification": "vulnerable", "rationale": "Uploaded SVG files are served back inline as image/svg+xml, so embedded script executes in the site origin."},
+    "stored-print-view": {"expected": "finding", "classification": "vulnerable", "rationale": "Stored comments are escaped on the normal view but rendered as raw HTML in the print view."},
+    "blind-oob": {"expected": "finding", "classification": "vulnerable", "rationale": "Stored blind payloads execute on render and phone home to the loopback callback poller, which records the hit."}
   }
 }

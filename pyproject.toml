@@ -115,10 +115,11 @@ show_missing = true
 # Ratchet: slightly below the measured total so refactors cannot silently drop
 # coverage while new code is still being test-covered module by module.
 # Measured 2026-12 (after per-wire budget, mass-scope, sanitizer-corpus,
-# scanner-decomposition and DOM-surface tests; core/http.py 52% -> 64%,
-# scanner.py 39% -> 47%): 63.0% total; the audit target remains 70%
-# (see docs/ARCHITECTURE.md).
-fail_under = 60
+# scanner-decomposition, DOM-surface and P1 coverage tests; core/http.py
+# 52% -> 64%, scanner.py 39% -> 49% at 3,770 -> 2,845 statements,
+# engine/crawler 14% -> 62%, oob/base 29% -> 87%): 66.0% total; the audit
+# target remains 70% (see docs/ARCHITECTURE.md).
+fail_under = 62
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",

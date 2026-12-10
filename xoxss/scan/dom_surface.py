@@ -22,7 +22,8 @@ observations are recorded as leads, never ``confirmed``.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, List, Optional, Sequence
+import re
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from xoxss.core.finding import Finding
@@ -51,6 +52,7 @@ class DomSurfaceMixin:
     _stop: Any
     add_finding: Any
     confirm_in_browser: Any
+    test_proto_pollution: Any
     _detector_failed: Any
     _test_id: Any
     _candidate_id_for_point: Any
@@ -77,6 +79,19 @@ class DomSurfaceMixin:
             await self._test_clipboard_surface(url, surface)
         if surface.clobber_candidates and points:
             await self._test_clobbering(url, surface, list(points))
+        if surface.pp_candidates and any(
+            _confidence_value(item) >= 0.8 for item in surface.pp_candidates
+        ):
+            # Static merge-sink + gadget confidence is high: drive the
+            # existing runtime PP probe (marker-on-Object.prototype proof,
+            # then gadget exploitation) even without --proto-pollution.
+            try:
+                await self.test_proto_pollution(url)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("proto_pollution_surface", exc, url=url)
+        await self._test_file_uploads(url, response, list(points))
         await self._test_csp_gadgets(url, response, surface, list(points))
 
     # -- postMessage (cross-origin) ------------------------------------------- #
@@ -248,6 +263,217 @@ class DomSurfaceMixin:
                 if self.add_finding(finding):
                     return
 
+    # -- file uploads ---------------------------------------------------------- #
+
+    def _file_form_points(self, url: str, response: Any) -> List[Any]:
+        """Build synthetic points for file inputs on the page (parse_form
+        excludes file fields from normal injection points by design)."""
+        text = getattr(response, "text", "") or ""
+        if not text:
+            return []
+        try:
+            from xoxss.detection.dom_static import HAS_BS4, _soup, parse_form
+            from xoxss.scan.injection import FormField, InjectionPoint
+
+            if not HAS_BS4:
+                return []
+            soup = _soup(text)
+        except Exception:
+            return []
+        points: List[Any] = []
+        for index, form in enumerate(soup.find_all("form")):
+            file_inputs = [
+                element
+                for element in form.find_all("input")
+                if (element.get("type") or "").lower() == "file" and element.get("name")
+            ]
+            if not file_inputs:
+                continue
+            action, method, fields = parse_form(form, url)
+            for element in file_inputs:
+                name = element.get("name") or ""
+                fields[name] = FormField(name=name, value="", type="file", tag="input")
+                points.append(
+                    InjectionPoint(
+                        url=action,
+                        method=method.upper(),
+                        param=name,
+                        value="",
+                        source="form",
+                        form_index=index,
+                        fields=dict(fields),
+                        page_url=url,
+                    )
+                )
+        return points
+
+    def _upload_render_candidates(self, resp: Any, point: Any, filename: str) -> List[str]:
+        """Ordered, deduped render URLs to check after an upload."""
+        candidates: List[str] = []
+        for link in re.findall(r'(?:href|src)\s*=\s*["\']([^"\']+)', resp.text or ""):
+            absolute = urljoin(point.url, link)
+            if filename in absolute or "upload" in absolute:
+                candidates.append(absolute)
+        if resp.url and filename in resp.url:
+            candidates.append(resp.url)
+        if point.page_url:
+            candidates.append(point.page_url)
+        origin = urlunsplit((urlsplit(point.url).scheme, urlsplit(point.url).netloc, "", "", ""))
+        candidates.append(f"{origin}/uploads/{filename}")
+        seen: set = set()
+        result: List[str] = []
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            result.append(candidate)
+            if len(result) >= 4:
+                break
+        return result
+
+    async def _test_file_uploads(
+        self, url: str, response: Any, points: Sequence[Any]
+    ) -> None:
+        """Upload marker SVG/HTML files to file fields and verify execution.
+
+        Only the point's own file field is touched, with inert marker
+        content (unique alert token); render candidates are the upload
+        response's links/redirect target and the conventional uploads path.
+        File inputs are excluded from normal injection points by
+        ``parse_form``, so when no discovered point carries a file field the
+        stage scans the page's forms itself.
+        """
+        file_points = [
+            p
+            for p in points
+            if any(
+                getattr(f, "type", "") == "file"
+                for f in (getattr(p, "fields", None) or {}).values()
+            )
+        ]
+        if not file_points:
+            file_points = self._file_form_points(url, response)
+        if not file_points:
+            return
+        try:
+            import io
+
+            from aiohttp import FormData
+        except Exception:
+            return
+        point = file_points[0]
+        token = unique_token()
+        variants = (
+            (
+                "svg",
+                f"xoxss-{token}.svg",
+                f'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(\'{token}\')"></svg>',
+                "image/svg+xml",
+            ),
+            (
+                "html",
+                f"xoxss-{token}.html",
+                f"<html><body><script>alert('{token}')</script></body></html>",
+                "text/html",
+            ),
+        )
+        for label, filename, content, ctype in variants:
+            if self._stop.is_set():
+                return
+            form = FormData()
+            for field_name, field in (getattr(point, "fields", None) or {}).items():
+                if getattr(field, "type", "") == "file":
+                    form.add_field(
+                        field_name,
+                        io.BytesIO(content.encode("utf-8")),
+                        filename=filename,
+                        content_type=ctype,
+                    )
+                else:
+                    form.add_field(field_name, str(getattr(field, "value", "") or ""))
+            method = point.method.upper() if point.method.upper() in ("POST", "PUT") else "POST"
+            try:
+                resp = await self.http.request(
+                    method,
+                    point.url,
+                    data=form,
+                    test_id=self._test_id(point.url, point.param, "upload"),
+                    point_key=self._candidate_id_for_point(point),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("file_upload", exc, stage=label, url=point.url)
+                continue
+            if resp.error:
+                continue
+            for candidate in self._upload_render_candidates(resp, point, filename):
+                if self._stop.is_set():
+                    break
+                try:
+                    got = await self.http.get(
+                        candidate,
+                        cache=False,
+                        test_id=self._test_id(candidate, point.param, "upload_render"),
+                        point_key=self._candidate_id_for_point(point),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._detector_failed("file_upload", exc, stage="render fetch", url=candidate)
+                    continue
+                if got.error or not got.text or token not in got.text:
+                    continue
+                served = (got.header("content-type", "") or "").lower()
+                executed = False
+                if self.pool is not None and getattr(self.pool, "engines", None):
+                    try:
+                        async with self.pool.borrow() as browser:
+                            await browser.navigate(candidate)
+                            await asyncio.sleep(0.3)
+                            hit = await browser.check_token(token, timeout=1.5)
+                            executed = bool(hit and hit.get("executed") == "yes")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._detector_failed("file_upload", exc, stage="browser proof", url=candidate)
+                if executed:
+                    self.add_finding(
+                        Finding(
+                            kind=f"Stored XSS via file upload ({label})",
+                            url=candidate,
+                            parameter=point.param,
+                            method="POST",
+                            payload=filename,
+                            evidence=f"Uploaded {label} file executed marker {token} when rendered at {candidate}",
+                            confidence="confirmed",
+                            confidence_rationale="Marker execution observed in a real browser on the rendered upload.",
+                            context="stored/file-upload",
+                            detail=f"Upload served as {served or 'unknown'} and executed in browser",
+                            poc_url=candidate,
+                            source="dom",
+                        )
+                    )
+                    return
+                if served.startswith(("text/html", "application/xhtml+xml", "image/svg+xml")):
+                    self.add_finding(
+                        Finding(
+                            kind=f"Stored XSS via file upload ({label})",
+                            url=candidate,
+                            parameter=point.param,
+                            method="POST",
+                            payload=filename,
+                            evidence=f"Uploaded {label} file served as {served} containing the marker",
+                            confidence="high",
+                            confidence_rationale="Upload is rendered back with an executable content type containing the marker; direct browser execution was not confirmed in this run.",
+                            context="stored/file-upload",
+                            detail=f"Upload served as {served}",
+                            poc_url=candidate,
+                            source="dom",
+                        )
+                    )
+                    return
+
     # -- CSP JSONP gadgets ------------------------------------------------------- #
 
     async def _test_csp_gadgets(
@@ -372,6 +598,11 @@ class DomSurfaceMixin:
             ).strip()
             return bool(self.add_finding(finding))
         return False
+
+
+def _confidence_value(item: Dict[str, object]) -> float:
+    value = item.get("confidence")
+    return float(value) if isinstance(value, (int, float)) else 0.0
 
 
 def _script_src_tokens(csp: str) -> List[str]:

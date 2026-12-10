@@ -27,7 +27,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from xoxss.core.protocols import ConsoleLike
 
 
-_MARKER_RE = re.compile(r"(?:[?&](?:m|marker|id|token)=)([A-Za-z0-9_-]{5,80})", re.I)
+_MARKER_RE = re.compile(r"(?:^|[\s?&\"'])(?:m|marker|id|token)=([A-Za-z0-9_\-]{5,80})", re.I)
 
 
 @dataclass
@@ -245,8 +245,8 @@ def parse_generic_payload(text: str, known: Optional[Iterable[str]] = None) -> L
     known_list = list(known or [])
     hits: List[OOBHit] = []
 
-    def add(raw: str, protocol: str = "", remote: str = "", full_id: str = "", timestamp: str = "") -> None:
-        marker = extract_marker(raw, known_list)
+    def add(raw: str, protocol: str = "", remote: str = "", full_id: str = "", timestamp: str = "", marker_hint: str = "") -> None:
+        marker = extract_marker(raw, known_list + ([marker_hint] if marker_hint else []))
         if not marker:
             return
         hits.append(
@@ -297,6 +297,7 @@ def parse_generic_payload(text: str, known: Optional[Iterable[str]] = None) -> L
                     ),
                     full_id=str(item.get("full-id") or item.get("full_id") or item.get("host") or ""),
                     timestamp=str(item.get("timestamp") or item.get("time") or ""),
+                    marker_hint=str(item.get("marker") or item.get("id") or item.get("token") or ""),
                 )
         return hits
 

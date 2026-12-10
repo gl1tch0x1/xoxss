@@ -119,6 +119,60 @@ class DomFixtureHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def do_POST(self) -> None:
+        from urllib.parse import parse_qs as _parse_qs
+        from urllib.parse import urlsplit as _urlsplit
+
+        path = _urlsplit(self.path).path
+        if path == "/upload":
+            import re as _re
+
+            ctype = self.headers.get("Content-Type", "")
+            boundary = ""
+            for part in ctype.split(";"):
+                part = part.strip()
+                if part.startswith("boundary="):
+                    boundary = part[len("boundary="):].strip('"')
+            try:
+                length = min(1_000_000, max(0, int(self.headers.get("Content-Length", "0"))))
+            except ValueError:
+                length = 0
+            body = self.rfile.read(length) if length else b""
+            if boundary:
+                for chunk in body.split(("--" + boundary).encode()):
+                    if b"\r\n\r\n" not in chunk:
+                        continue
+                    head, _, data = chunk.partition(b"\r\n\r\n")
+                    if data.endswith(b"\r\n"):
+                        data = data[:-2]
+                    head_text = head.decode("utf-8", "replace")
+                    fname = _re.search(r'filename="([^"]+)"', head_text)
+                    if fname:
+                        safe = fname.group(1).replace("/", "_").replace("\\", "_")
+                        self.server.state["uploads"][safe] = (data, "")  # type: ignore[attr-defined]
+            links = "".join(
+                f"<li><a href='/uploads/{name}'>{name}</a></li>"
+                for name in self.server.state["uploads"]  # type: ignore[attr-defined]
+            )
+            self._send(f"<p>Uploaded</p><ul>{links}</ul>")
+            return
+        if path.rstrip("/") in ("/stored-print", "/stored-print/print", "/blind-store"):
+            try:
+                length = min(16_384, max(0, int(self.headers.get("Content-Length", "0"))))
+                form = _parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+                comment = form.get("comment", [""])[0]
+                if comment:
+                    self.server.state["stored"].append(comment[:2000])  # type: ignore[attr-defined]
+            except (ValueError, OSError):
+                self._send("Bad request", ctype="text/plain")
+                return
+            self.send_response(303)
+            self.send_header("Location", path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send("Not found", ctype="text/plain")
+
     def do_GET(self) -> None:
         from urllib.parse import parse_qs, urlsplit
 
@@ -158,6 +212,65 @@ class DomFixtureHandler(BaseHTTPRequestHandler):
                 "});"
                 "</script>"
             )
+        elif parsed.path == "/pp":
+            self._send(
+                "<main id='out'></main><script>"
+                "function parseBracket(qs){ const o={};"
+                " for (const pair of new URLSearchParams(qs)) {"
+                "  const parts = pair[0].replace(/]/g, '').split(/\\[|\\./).filter(Boolean);"
+                "  let cur = o;"
+                "  for (let i = 0; i < parts.length - 1; i++) {"
+                "    cur[parts[i]] = cur[parts[i]] || {}; cur = cur[parts[i]]; }"
+                "  cur[parts[parts.length - 1]] = pair[1]; }"
+                " return o; }"
+                "function merge(t, s) { for (const k in s) {"
+                "  if (s[k] && typeof s[k] === 'object') merge(t[k] = t[k] || {}, s[k]);"
+                "  else t[k] = s[k]; } return t; }"
+                "const opts = merge({}, parseBracket(location.search.slice(1)));"
+                "const out = document.querySelector('#out');"
+                "if (opts.html) out.innerHTML = opts.html;"
+                "</script>"
+            )
+        elif parsed.path == "/upload":
+            links = "".join(
+                f"<li><a href='/uploads/{name}'>{name}</a></li>" for name in self.server.state["uploads"]  # type: ignore[attr-defined]
+            )
+            self._send(
+                "<form method='post' enctype='multipart/form-data' action='/upload'>"
+                "<input name='title'><input type='file' name='file'>"
+                "<button>Upload</button></form><ul>" + links + "</ul>"
+            )
+        elif parsed.path.startswith("/uploads/"):
+            name = parsed.path[len("/uploads/"):]
+            entry = self.server.state["uploads"].get(name)  # type: ignore[attr-defined]
+            if entry is None:
+                self._send("Not found", ctype="text/plain")
+            else:
+                data, declared = entry
+                ctype = "image/svg+xml" if name.endswith(".svg") else "text/html; charset=utf-8" if name.endswith(".html") else declared or "text/plain"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        elif parsed.path.rstrip("/") in ("/stored-print", "/stored-print/print", "/blind-store"):
+            print_view = "print=1" in parsed.query or parsed.path.rstrip("/").endswith("/print")
+            stored = self.server.state["stored"]  # type: ignore[attr-defined]
+            rendered = "".join(
+                f"<li>{item if (print_view or parsed.path == '/blind-store') else __import__('html').escape(item)}</li>"
+                for item in stored
+            )
+            self._send(
+                "<form method='post'><input name='comment'><button>Save</button></form>"
+                f"<ul>{rendered}</ul>"
+            )
+        elif parsed.path == "/oob-poll":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            marker = params.get("m", [""])[0]
+            hits = self.server.state["oob_hits"]  # type: ignore[attr-defined]
+            if marker:
+                hits.append({"marker": marker, "raw": f"callback m={marker}", "protocol": "http", "remote-address": "127.0.0.1"})
+            self._send(json.dumps({"hits": hits}), ctype="application/json")
         elif parsed.path == "/api/jsonp":
             callback = params.get("callback", [""])[0]
             self._send(
@@ -184,6 +297,7 @@ class DomFixtureHandler(BaseHTTPRequestHandler):
 @pytest.fixture
 def dom_server() -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), DomFixtureHandler)
+    server.state = {"uploads": {}, "stored": [], "oob_hits": []}  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -195,9 +309,8 @@ def dom_server() -> Iterator[str]:
         thread.join(timeout=2)
 
 
-def _scanner(target: str, tmp_path: Path) -> XSSScanner:
-    config = ScanConfig(
-        target=target,
+def _scanner(target: str, tmp_path: Path, **overrides: Any) -> XSSScanner:
+    config_kwargs: Dict[str, Any] = dict(
         no_browser=False,
         browser=cast(Any, "playwright"),
         headless=True,
@@ -219,6 +332,8 @@ def _scanner(target: str, tmp_path: Path) -> XSSScanner:
         confirm=cast(Any, "browser"),
         state_dir=str(tmp_path / "state"),
     )
+    config_kwargs.update(overrides)
+    config = ScanConfig(target=target, **config_kwargs)
     return XSSScanner(config.target, config, Console(quiet=True, log_file=None))
 
 
@@ -269,4 +384,85 @@ def test_csp_jsonp_gadget_executes(dom_server: str, tmp_path: Path) -> None:
     scanner = _scanner(dom_server + "/csp-gadget?cb=x", tmp_path)
     findings = _run(scanner)
     hits = [f for f in findings if "jsonp" in f.kind.lower() or "gadget" in f.kind.lower()]
+    assert hits, [(f.kind, f.parameter, f.confidence) for f in findings]
+
+
+# --------------------------------------------------------------------------- #
+# P1: sanitizer fingerprinting + prototype-pollution inventory (unit)
+# --------------------------------------------------------------------------- #
+
+
+def test_inventory_fingerprints_dompurify_with_risky_config() -> None:
+    js = (
+        "window.DOMPurify = { version: '3.1.0' };\n"
+        "const clean = DOMPurify.sanitize(dirty, {SAFE_FOR_XML: false, ADD_TAGS: ['math']});"
+    )
+    surface = analyze_js_surface(
+        "https://example.test/page", [_Script("https://example.test/app.js", js)]
+    )
+    assert len(surface.sanitizers) == 1
+    entry = surface.sanitizers[0]
+    assert entry["name"] == "DOMPurify"
+    assert entry["version"] == "3.1.0"
+    assert "SAFE_FOR_XML" in entry["config_flags"]  # type: ignore[operator]
+    assert entry["safe_for_xml_off"] is True
+
+
+def test_inventory_detects_pp_sink_with_gadget() -> None:
+    js = (
+        "function merge(t, s) { for (const k in s) { t[k] = s[k]; } return t; }\n"
+        "const opts = merge({}, JSON.parse(input));\n"
+        "out.innerHTML = opts.html || '';"
+    )
+    surface = analyze_js_surface("https://example.test/", [_Script("https://example.test/a.js", js)])
+    assert surface.pp_candidates
+    assert surface.pp_candidates[0]["confidence"] >= 0.8  # type: ignore[operator]
+
+
+# --------------------------------------------------------------------------- #
+# P1: browser integration (PP, file upload, stored print view, blind OOB)
+# --------------------------------------------------------------------------- #
+
+
+@requires_browser
+def test_proto_pollution_confirmed_on_fixture(dom_server: str, tmp_path: Path) -> None:
+    scanner = _scanner(dom_server + "/pp", tmp_path)
+    findings = _run(scanner)
+    hits = [f for f in findings if "prototype pollution" in f.kind.lower()]
+    assert hits, [(f.kind, f.parameter, f.confidence) for f in findings]
+    assert any(f.confidence == "confirmed" for f in hits)
+
+
+@requires_browser
+def test_svg_file_upload_executes(dom_server: str, tmp_path: Path) -> None:
+    scanner = _scanner(dom_server + "/upload", tmp_path, stored=True)
+    findings = _run(scanner)
+    hits = [f for f in findings if "file upload" in f.kind.lower()]
+    assert hits, [(f.kind, f.parameter, f.confidence) for f in findings]
+    assert any(f.confidence == "confirmed" for f in hits)
+
+
+@requires_browser
+def test_stored_payload_executes_in_print_view(dom_server: str, tmp_path: Path) -> None:
+    scanner = _scanner(dom_server + "/stored-print", tmp_path, stored=True)
+    findings = _run(scanner)
+    hits = [f for f in findings if "stored" in f.kind.lower()]
+    assert hits, [(f.kind, f.parameter, f.confidence) for f in findings]
+    assert any(f.confidence == "confirmed" for f in hits)
+
+
+@requires_browser
+def test_blind_oob_callback_confirmed(dom_server: str, tmp_path: Path) -> None:
+    poll_url = dom_server + "/oob-poll"
+    scanner = _scanner(
+        dom_server + "/blind-store",
+        tmp_path,
+        stored=True,
+        oob_poll=poll_url,
+        blind=poll_url,
+        oob_interval=1,
+        oob_wait=15,
+    )
+    findings = _run(scanner)
+    hits = [f for f in findings if "blind" in f.kind.lower()]
     assert hits, [(f.kind, f.parameter, f.confidence) for f in findings]

@@ -17,6 +17,9 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Sequence
 
 
+from xoxss.analysis.proto_pollution import PrototypePollutionDetector
+
+
 @dataclass
 class DomSurface:
     url: str
@@ -28,6 +31,8 @@ class DomSurface:
     script_src_sinks: List[Dict[str, object]] = field(default_factory=list)
     clipboard_handlers: List[Dict[str, object]] = field(default_factory=list)
     csp_gadget_pages: List[Dict[str, object]] = field(default_factory=list)
+    sanitizers: List[Dict[str, object]] = field(default_factory=list)
+    pp_candidates: List[Dict[str, object]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -40,6 +45,8 @@ class DomSurface:
             "script_src_sinks": self.script_src_sinks,
             "clipboard_handlers": self.clipboard_handlers,
             "csp_gadget_pages": self.csp_gadget_pages,
+            "sanitizers": self.sanitizers,
+            "pp_candidates": self.pp_candidates,
         }
 
     @property
@@ -113,6 +120,52 @@ _MESSAGE_LISTENER_RE = re.compile(
 _CLIPBOARD_RE = re.compile(r"clipboardData\s*\.\s*getData\s*\(\s*['\"]([^'\"]+)['\"]")
 _PASTE_RE = re.compile(r"addEventListener\s*\(\s*['\"]paste['\"]")
 
+# Sanitizer fingerprints (presence + version + risky config keys near the
+# sanitize call).  Config-audit leads, not findings by themselves.
+_SANITIZER_PATTERNS = (
+    ("DOMPurify", re.compile(r"DOMPurify")),
+    ("sanitize-html", re.compile(r"sanitize[- ]?html|sanitizeHtml", re.I)),
+    ("js-xss", re.compile(r"filterXSS|js-xss")),
+)
+_SANITIZER_VERSION_RE = re.compile(r"version\s*[:=]\s*['\"](\d+\.\d+\.\d+)['\"]")
+_SANITIZE_CALL_RE = re.compile(r"\.sanitize\s*\(")
+_SANITIZER_CONFIG_KEYS = (
+    "SAFE_FOR_XML", "SAFE_FOR_TEMPLATES", "ADD_TAGS", "ADD_ATTR", "FORBID_TAGS",
+    "FORBID_ATTR", "ALLOWED_TAGS", "ALLOWED_ATTR", "USE_PROFILES",
+    "CUSTOM_ELEMENT_HANDLING", "ALLOW_UNKNOWN_PROTOCOLS", "ADD_URI_SAFE_ATTR",
+    "ADD_DATA_URI_TAGS", "WHOLE_DOCUMENT", "IN_PLACE", "RETURN_DOM",
+    "SANITIZE_DOM", "SANITIZE_NAMED_PROPS",
+)
+
+
+def _detect_sanitizers(content: str, script_url: str) -> List[Dict[str, object]]:
+    found: List[Dict[str, object]] = []
+    for name, pattern in _SANITIZER_PATTERNS:
+        match = pattern.search(content)
+        if not match:
+            continue
+        version = ""
+        if name == "DOMPurify":
+            version_match = _SANITIZER_VERSION_RE.search(content, max(0, match.start() - 200), match.start() + 600)
+            if version_match:
+                version = version_match.group(1)
+        flags: List[str] = []
+        call = _SANITIZE_CALL_RE.search(content, match.start())
+        if call:
+            options_text = content[call.start() : call.start() + 2000]
+            flags = [key for key in _SANITIZER_CONFIG_KEYS if key in options_text]
+        found.append(
+            {
+                "name": name,
+                "version": version,
+                "url": script_url,
+                "line": _line_of(content, match.start()),
+                "config_flags": flags,
+                "safe_for_xml_off": bool(flags and "SAFE_FOR_XML" in flags and re.search(r"SAFE_FOR_XML\s*:\s*false", content)),
+            }
+        )
+    return found
+
 
 def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
@@ -158,6 +211,7 @@ def analyze_js_surface(page_url: str, scripts: Sequence[object]) -> DomSurface:
     assigned_globals = set(_BUILTIN_GLOBALS)
     clobber_reads: Dict[tuple, Dict[str, object]] = {}
     seen_endpoints = set()
+    pp_detector = PrototypePollutionDetector()
 
     for script in scripts:
         content = getattr(script, "content", "") or ""
@@ -243,6 +297,32 @@ def analyze_js_surface(page_url: str, scripts: Sequence[object]) -> DomSurface:
 
     # CSP-gadget sink pages: a script.src assignment whose RHS mentions a
     # URLSearchParams/param read or a JSONP-ish endpoint string.
+    surface.sanitizers = [
+        item
+        for script in scripts
+        for item in _detect_sanitizers(getattr(script, "content", "") or "", str(getattr(script, "url", "") or page_url))
+    ]
+    surface.pp_candidates = []
+    for script in scripts:
+        content = getattr(script, "content", "") or ""
+        if not content:
+            continue
+        try:
+            analysis = pp_detector.detect_prototype_pollution(
+                content, str(getattr(script, "url", "") or page_url)
+            )
+        except Exception:
+            continue
+        if analysis.has_pollution_sources:
+            surface.pp_candidates.append(
+                {
+                    "url": str(getattr(script, "url", "") or page_url),
+                    "sources": [source.value for source in analysis.pollution_sources],
+                    "gadgets": list(analysis.gadgets),
+                    "frameworks": list(analysis.frameworks),
+                    "confidence": analysis.confidence,
+                }
+            )
     for sink in surface.script_src_sinks:
         rhs = str(sink.get("rhs") or "")
         if "callback" in rhs or "jsonp" in rhs or "location.search" in rhs or "URLSearchParams" in rhs:

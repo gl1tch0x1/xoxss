@@ -190,6 +190,16 @@ def run_case(  # noqa: C901
             command += ["--max-requests-per-point", str(int(max_requests_per_point))]
         if reserve_for_confirmation:
             command += ["--reserve-for-confirmation", str(int(reserve_for_confirmation))]
+        if case.get("proto_pollution"):
+            command += ["--proto-pollution"]
+        if case.get("oob_poll"):
+            poll_url = base_url.rstrip("/") + "/oob-poll"
+            command += [
+                "--oob-poll", poll_url,
+                "--blind", poll_url,
+                "--oob-interval", "1",
+                "--oob-wait", "15",
+            ]
     if browser != "none" and case.get("browser"):
         command += ["--browser", browser, "--headless"]
         if case.get("dom_source_probes"):
