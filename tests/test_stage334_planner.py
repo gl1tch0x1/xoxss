@@ -751,7 +751,8 @@ def test_json_report_exposes_planner_and_evidence_state(
     scanner = build_scanner(config)
     asyncio.run(scanner.run())
 
-    reports = list(report_dir.glob("*-latest.json"))
+    assert scanner.target_report_dir is not None
+    reports = list(scanner.target_report_dir.rglob("*-latest.json"))
     assert len(reports) == 1
     payload = json.loads(reports[0].read_text(encoding="utf-8"))
 

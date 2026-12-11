@@ -127,7 +127,7 @@ class ReportingMixin:
             return
         if "all" in formats:
             formats = ["json", "md", "html", "sarif", "compliance", "collab"]
-        report_dir = Path(self.args.report_dir)
+        report_dir = Path(getattr(self, "report_dir", None) or self.args.report_dir)
         try:
             report_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

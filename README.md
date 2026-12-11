@@ -350,7 +350,7 @@ console summary counts) contain **confirmed findings only**. Medium/high evidenc
 reported in a separate, labelled `unverified_evidence` channel; pass
 `--min-confidence low|medium|high` to include it in the main findings list as a
 diagnostic opt-in. Candidates (findings and low leads) are tracked in a local SQLite
-candidate database (`<state-dir>/temp/findings.db`) with a validation lifecycle
+candidate database (`<state-dir>/target_report/<target>/temp/findings.db`) with a validation lifecycle
 (`detected → pending_validation → validating → confirmed|inconclusive|rejected|expired`);
 inspect it with `--list-findings [--finding-id <prefix>]`. PoCs are generated only for
 confirmed findings and URL PoCs are independently re-executed with a fresh marker

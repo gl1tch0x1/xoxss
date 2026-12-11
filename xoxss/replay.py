@@ -48,7 +48,18 @@ def _replay_report_path(args: argparse.Namespace) -> Optional[Path]:
         except OSError:
             return 0.0
 
-    candidates = sorted(report_dir.glob("*.json"), key=_mtime, reverse=True)
+    candidates = sorted(report_dir.rglob("*.json"), key=_mtime, reverse=True)
+    if not candidates:
+        # Per-target report directories live under the target-report root
+        # (<state-dir>/target_report by default).
+        extra_root = getattr(args, "target_report_dir", "") or ""
+        if extra_root:
+            search_root = Path(extra_root)
+        else:
+            state_dir = Path(getattr(args, "state_dir", None) or DEFAULT_STATE_DIR)
+            search_root = state_dir / "target_report"
+        if search_root.is_dir():
+            candidates = sorted(search_root.rglob("*.json"), key=_mtime, reverse=True)
     return candidates[0] if candidates else None
 
 

@@ -126,22 +126,43 @@ def _run_findings_inspector(args: argparse.Namespace, console: Console) -> int:
     from xoxss.core.finding_db import FindingDB
 
     state_dir = Path(getattr(args, "state_dir", None) or ".xoxss")
-    db_path = state_dir / "temp" / "findings.db"
-    if not db_path.is_file():
-        console.info(f"No finding database found at {db_path} — run a scan first.")
+    report_dir = Path(
+        getattr(args, "report_dir", "") or state_dir / "reports"
+    )
+    db_paths: List[Path] = []
+    seen_paths = set()
+    search_roots = [report_dir, state_dir / "target_report"]
+    explicit_root = str(getattr(args, "target_report_dir", "") or "").strip()
+    if explicit_root:
+        search_roots.append(Path(explicit_root))
+    legacy = state_dir / "temp" / "findings.db"
+    if legacy.is_file():
+        db_paths.append(legacy)
+        seen_paths.add(legacy)
+    for root in search_roots:
+        if root.is_dir():
+            for candidate in sorted(root.glob("*/temp/findings.db")):
+                if candidate not in seen_paths:
+                    seen_paths.add(candidate)
+                    db_paths.append(candidate)
+    if not db_paths:
+        console.info(
+            f"No finding database found under {state_dir} "
+            f"(checked temp/ and per-target report directories) — run a scan first."
+        )
         return 0
-    db = FindingDB(str(db_path))
+    dbs = [FindingDB(str(path)) for path in db_paths]
     wanted = str(getattr(args, "finding_id", "") or "").strip().lower()
     if wanted:
-        matches = [
-            row
-            for row in db.list_findings(limit=5000)
-            if str(row.get("finding_id") or "").lower().startswith(wanted)
-        ]
+        matches = []
+        for db in dbs:
+            for row in db.list_findings(limit=5000):
+                if str(row.get("finding_id") or "").lower().startswith(wanted):
+                    matches.append((db, row))
         if not matches:
-            console.error(f"No finding matches '{wanted}' in {db_path}")
+            console.error(f"No finding matches '{wanted}' in any finding database")
             return 1
-        for row in matches:
+        for db, row in matches:
             fid = str(row.get("finding_id") or "")
             console.rule(f"finding {fid}")
             console.info(f"Kind       : {row.get('kind')}")
@@ -176,16 +197,23 @@ def _run_findings_inspector(args: argparse.Namespace, console: Console) -> int:
                         f"{event.get('detail') or ''}".rstrip()
                     )
         return 0
-    counts = db.counts()
-    if not counts:
-        console.info(f"No candidates recorded in {db_path} yet.")
+    merged_counts: dict = {}
+    all_rows: List[tuple] = []
+    for db in dbs:
+        for state_name, count in db.counts().items():
+            merged_counts[state_name] = merged_counts.get(state_name, 0) + count
+        for row in db.list_findings(limit=200):
+            all_rows.append((db, row))
+    if not merged_counts:
+        console.info("No candidates recorded in the finding database(s) yet.")
         return 0
     console.rule("finding database")
     console.info(
         "Lifecycle counts: "
-        + ", ".join(f"{state}={count}" for state, count in sorted(counts.items()))
+        + ", ".join(f"{state}={count}" for state, count in sorted(merged_counts.items()))
     )
-    for row in db.list_findings(limit=200):
+    all_rows.sort(key=lambda pair: str(pair[1].get("first_seen") or ""), reverse=True)
+    for db, row in all_rows[:200]:
         poc = db.poc_for_finding(str(row.get("finding_id") or ""))
         poc_note = f" poc={poc.get('status')}" if poc else ""
         console.raw(

@@ -877,7 +877,19 @@ def build_parser(
         action="store_true",
         help="write raw JavaScript secret values into reports (default: masked)",
     )
-    output.add_argument("--report-dir", default=os.path.join(default_state_dir, "reports"), help="report directory")
+    output.add_argument("--report-dir", default=os.path.join(default_state_dir, "reports"), help="report directory (used directly with --no-target-report; otherwise reports land in the per-target directory)")
+    output.add_argument(
+        "--target-report",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="store every scan artifact (reports, checkpoint, evidence, screenshots, finding DB) in one per-target directory (default: on; --no-target-report restores the flat layout)",
+    )
+    output.add_argument(
+        "--target-report-dir",
+        metavar="PATH",
+        default="",
+        help="root directory for per-target report directories (default: <state-dir>/target_report)",
+    )
     output.add_argument(
         "--events-jsonl", metavar="PATH",
         help="write versioned JSONL scan lifecycle, discovery, and finding events",

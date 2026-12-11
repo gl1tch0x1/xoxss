@@ -109,7 +109,8 @@ def test_scanner_run_and_reports(
     assert bool(findings) is expect_finding
     assert scanner.http.session is None
     assert scanner.pool is None
-    reports = list(report_dir.glob("*-latest.json"))
+    assert scanner.target_report_dir is not None
+    reports = list(scanner.target_report_dir.rglob("*-latest.json"))
     assert len(reports) == 1
     report = json.loads(reports[0].read_text(encoding="utf-8"))
     assert report["verification"]["browser_requested"] is False

@@ -195,8 +195,9 @@ def test_scanner_records_candidates_and_supersession(tmp_path: Path) -> None:
     assert lead.finding_id == confirmed.finding_id
     assert _row(scanner.finding_db, lead.finding_id)["confidence"] == "confirmed"
 
-    # The DB file lives under <state-dir>/temp/ and survives a fresh handle.
-    db_file = tmp_path / "state" / "temp" / "findings.db"
+    # The DB file lives in the per-target report tree and survives a fresh handle.
+    assert scanner.target_report_dir is not None
+    db_file = scanner.target_report_dir / "temp" / "findings.db"
     assert db_file.is_file()
     reopened = FindingDB(str(db_file))
     assert _row(reopened, confirmed.finding_id)["lifecycle"] == LIFECYCLE_CONFIRMED

@@ -139,6 +139,8 @@ class ScanConfig:
     revalidate_limit: int = 10
     list_findings: bool = False
     finding_id: str = ""
+    target_report: bool = True
+    target_report_dir: str = ""
     fuzz_words: int = 100
     fuzz_budget: int = 400
     fuzz_param_targets: int = 25

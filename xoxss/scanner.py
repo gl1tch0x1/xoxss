@@ -355,6 +355,23 @@ except Exception:  # pragma: no cover
 
 DEFAULT_STATE_DIR = ".xoxss"
 
+
+def target_report_slug(target: str) -> str:
+    """Directory name for one target's report tree.
+
+    ``<host>[-<path…>]-<tag6>`` — readable host/path plus a short digest of
+    the full normalized target so same-host targets (different ports/paths/
+    queries) never collide.
+    """
+    parts = urlsplit(target)
+    host = parts.netloc or parts.path or "target"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-._") or "target"
+    path_bits = [seg for seg in re.split(r"[^A-Za-z0-9._-]+", parts.path or "") if seg]
+    if path_bits:
+        cleaned = cleaned + "-" + "-".join(path_bits[:3])
+    digest = hashlib.sha1(target.encode("utf-8", "replace")).hexdigest()[:6]
+    return (cleaned[:72].rstrip("-._") or "target") + "-" + digest
+
 #: Reflection contexts in which a delimiting prefix can open a real tag.  The
 #: dangling-markup probe is skipped everywhere else (JSON, URL, inert zones).
 _DANGLING_CONTEXTS: frozenset[str] = frozenset({
@@ -451,11 +468,13 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 "will be scanned without them",
                 important=False,
             )
-        self.state = StateStore(self.target, args.state_dir, enabled=not args.no_state, console=console)
+        _state_dir, _report_dir, self.target_report_dir = self._resolve_target_dirs(args)
+        self.report_dir = _report_dir
+        self.state = StateStore(self.target, _state_dir, enabled=not args.no_state, console=console)
         # Candidate-finding database (lifecycle + PoC state); see
         # _open_finding_db.  A DB failure must never break scanning.
-        self.finding_db = self._open_finding_db(args)
-        evidence_root = Path(getattr(args, "state_dir", ".xoxss")) / "evidence"
+        self.finding_db = self._open_finding_db(args, _state_dir)
+        evidence_root = Path(_state_dir) / "evidence"
         self.evidence_store = EvidenceStore(evidence_root, console=console)
         # Resume marker registry/run seed for deterministic correlation.
         try:
@@ -666,7 +685,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self._ai_only = bool(getattr(args, "ai_only", False) and self.ai is not None)
         self._stop = asyncio.Event()
         self._status_task: Optional[asyncio.Task] = None
-        self.screenshot_dir = Path(args.state_dir) / "screenshots"
+        self.screenshot_dir = Path(_state_dir) / "screenshots"
         self._stored_checked: Set[str] = set()
         self._stored_attempts: Dict[str, int] = {}
         # Populated by check_stored() so _test_stored_candidate() can report the
@@ -1017,15 +1036,50 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 )
             )
 
-    def _open_finding_db(self, args: Any) -> Optional[FindingDB]:
-        """Open the candidate DB (persistent under <state-dir>/temp, or
-        in-memory when checkpoint state is disabled) and sweep expired
+    def _resolve_target_dirs(self, args: Any) -> Tuple[str, str, Optional[Path]]:
+        """Resolve effective (state_dir, report_dir, target_dir) for this scan.
+
+        With target reports enabled (default), every artifact for this
+        target — reports, checkpoint, evidence, screenshots, finding DB —
+        lives under one per-target directory created up front:
+        ``<root>/<target-slug>/`` where root is ``--target-report-dir`` or
+        ``<state-dir>/target_report``.  Disabled (or on mkdir failure) the
+        legacy flat layout under state/report dirs is used unchanged.
+        """
+        legacy_state = str(getattr(args, "state_dir", DEFAULT_STATE_DIR) or DEFAULT_STATE_DIR)
+        legacy_report = str(
+            getattr(args, "report_dir", "") or os.path.join(legacy_state, "reports")
+        )
+        if not getattr(args, "target_report", True):
+            return legacy_state, legacy_report, None
+        root_value = str(getattr(args, "target_report_dir", "") or "").strip()
+        root = (
+            Path(root_value).expanduser()
+            if root_value
+            else Path(legacy_state) / "target_report"
+        )
+        target_dir = root / target_report_slug(self.target)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("state", "temp", "evidence", "screenshots"):
+                (target_dir / sub).mkdir(parents=True, exist_ok=True)
+            self.console.info(f"Target report directory: {target_dir}", important=False)
+        except OSError as exc:
+            self.console.warn(
+                f"Cannot create target report directory {target_dir}: {exc}; using flat layout"
+            )
+            return legacy_state, legacy_report, None
+        return str(target_dir), str(target_dir), target_dir
+
+    def _open_finding_db(self, args: Any, state_dir: str) -> Optional[FindingDB]:
+        """Open the candidate DB (persistent under <effective-state-dir>/temp,
+        or in-memory when checkpoint state is disabled) and sweep expired
         candidates.  Failures degrade to no DB, never a broken scan."""
         try:
             db_path = (
                 ":memory:"
                 if getattr(args, "no_state", False)
-                else str(Path(getattr(args, "state_dir", ".xoxss")) / "temp" / "findings.db")
+                else str(Path(state_dir) / "temp" / "findings.db")
             )
             db = FindingDB(db_path)
             db.expire_stale()

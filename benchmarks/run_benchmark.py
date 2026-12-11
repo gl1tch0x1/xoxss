@@ -123,7 +123,8 @@ def free_port() -> int:
 
 
 def latest_report(directory: Path) -> Optional[Path]:
-    reports = sorted(directory.glob("*.json"), key=lambda path: path.stat().st_mtime)
+    # Reports land in a per-target subdirectory of the report dir.
+    reports = sorted(directory.rglob("*.json"), key=lambda path: path.stat().st_mtime)
     return reports[-1] if reports else None
 
 
@@ -162,6 +163,8 @@ def run_case(  # noqa: C901
         "json",
         "--report-dir",
         str(report_dir),
+        "--state-dir",
+        str(report_dir / "state"),
         "--max-payloads",
         "8",
     ]
