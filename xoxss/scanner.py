@@ -1811,33 +1811,28 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             self.console.set_status(self._render_status(rps, spin))
 
     def _render_status(self, rps: int, spin: int) -> str:
+        """Minimal live footer: confirmed · leads · req · rate · elapsed (+bar)."""
         s = self.stats
-        dim = bcolors.DIM
-        label = f"{bcolors.BOLD}{bcolors.GREY}"
-        bold = bcolors.BOLD
-        if _ui is not None and _ui.enabled():
-            spinner = _ui.paint(_ui.SPINNER[spin % len(_ui.SPINNER)], _ui.BRAND_BRIGHT)
-            sep = _ui.paint("|", bcolors.GREY)
-        else:
-            spinner = ""
-            sep = "|"
-        findings_word = "findings "
-        findings_val = len(self.findings)
-        findings_part = (
-            f"{bcolors.FAIL}{bcolors.BOLD}{findings_word}{findings_val}{bcolors.ENDC}"
-            if findings_val
-            else f"{label}{findings_word}{findings_val}{bcolors.ENDC}"
+        confirmed = sum(
+            1
+            for finding in self.findings
+            if str(finding.confidence or "").lower() == "confirmed"
         )
-        return (
-            f"{spinner} {dim}[ {bcolors.ENDC}"
-            f"{label}rps{bcolors.ENDC} {bold}{rps:>3}{bcolors.ENDC} {dim}{sep}{bcolors.ENDC} "
-            f"{label}req{bcolors.ENDC} {bold}{s.requests:>6}{bcolors.ENDC} {dim}{sep}{bcolors.ENDC} "
-            f"{label}urls{bcolors.ENDC} {bold}{s.urls_done}/{s.urls_total}{bcolors.ENDC} {dim}{sep}{bcolors.ENDC} "
-            f"{label}points{bcolors.ENDC} {bold}{s.points}{bcolors.ENDC} {dim}{sep}{bcolors.ENDC} "
-            f"{label}payloads{bcolors.ENDC} {bold}{s.payloads}{bcolors.ENDC} {dim}{sep}{bcolors.ENDC} "
-            f"{findings_part} "
-            f"{dim}]{bcolors.ENDC}"
+        elapsed_s = int(s.elapsed)
+        elapsed = f"{elapsed_s // 60:02d}:{elapsed_s % 60:02d}"
+        confirmed_part = (
+            f"{bcolors.FAIL}{bcolors.BOLD}{confirmed} confirmed{bcolors.ENDC}"
+            if confirmed
+            else f"{bcolors.DIM}0 confirmed{bcolors.ENDC}"
         )
+        text = (
+            f"{confirmed_part} {bcolors.DIM}· {len(self.leads)} leads"
+            f" · {s.requests:,} req · {rps}/s · {elapsed}{bcolors.ENDC}"
+        )
+        if _ui is not None and _ui.enabled() and s.urls_total:
+            fraction = min(1.0, s.urls_done / max(1, s.urls_total))
+            text += f" {_ui.bar(fraction, width=12)}"
+        return text
 
     # -- discovery --------------------------------------------------------------------
     async def discover_browser_requests(self, urls: Sequence[str]) -> List[str]:

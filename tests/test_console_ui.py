@@ -117,13 +117,10 @@ def test_briefing_vectors_overflow_and_labels_render_correctly(tmp_path, capsys)
     # not replaced by a hard-coded string.
     assert "oracle" in plain
     assert "screenshots" in plain
-    # Solid panel background + brand accent border.
-    assert "\033[48;5;235m" in out
-    assert "\033[38;5;196m" in out
-
-    panel_lines = [line for line in plain.splitlines() if "│" in line or line.startswith(("╭", "╰"))]
-    widths = {len(line) for line in panel_lines}
-    assert len(widths) == 1, f"briefing panel misaligned: {widths}"
+    # Minimal v3 briefing: two plain lines, no boxed panel chrome.
+    assert "│" not in plain and "╭" not in plain and "╰" not in plain
+    non_empty = [line for line in plain.splitlines() if line.strip()]
+    assert 2 <= len(non_empty) <= 4
 
 
 def test_briefing_rows_label_concurrency_not_requests() -> None:

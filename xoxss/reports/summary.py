@@ -6,7 +6,6 @@ engine, and so the scanner module stays focused on detection and orchestration.
 
 from __future__ import annotations
 
-from collections import Counter
 from typing import TYPE_CHECKING, Any, List, Tuple
 
 try:
@@ -14,7 +13,6 @@ try:
 except Exception:  # pragma: no cover - standalone checkout edge case
     _ui = None
 
-from xoxss.core.finding import CONFIDENCE_LEVELS
 from xoxss.utils.console import bcolors, fmt_duration, strip_ansi
 from xoxss.utils.helpers import truncate
 
@@ -55,7 +53,8 @@ class SummaryMixin:
         console.rule("scan summary")
         console.raw("")
         total = self._print_summary_header(stats)
-        self._print_summary_rows()
+        if getattr(console, "verbose", False):
+            self._print_summary_rows()
         self._print_summary_verdict(total)
         self._print_detector_failures(stats)
         self._print_findings_section()
@@ -93,62 +92,33 @@ class SummaryMixin:
         return [finding for finding in self.findings if id(finding) not in reported_ids]
 
     def _print_summary_header(self, stats: Any) -> int:
+        """One-line minimal summary header; returns the confirmed count."""
         console = self.console
         reported = self._reported_findings()
-        confidence_counts = Counter(
-            finding.confidence or "low" for finding in reported
-        )
-        total = sum(
+        confirmed = sum(
             1
             for finding in reported
             if str(getattr(finding, "confidence", "") or "").lower() == "confirmed"
         )
-        tally = " / ".join(
-            f"{confidence_counts[level]} {level}"
-            for level in CONFIDENCE_LEVELS
-            if confidence_counts[level]
-        )
-        finding_style = f"{bcolors.FAIL}{bcolors.BOLD}" if total else bcolors.GREY
-        findings_value = f"{total}" + (f"  [{tally}]" if tally else "")
-        if len(reported) > total:
-            findings_value += f" (+{len(reported) - total} unverified shown via --min-confidence)"
-        header = [
-            ("TARGET", self.target, ""),
-            ("DURATION", fmt_duration(stats.elapsed), ""),
-            (
-                "FINDINGS",
-                findings_value,
-                finding_style,
-            ),
-            ("PAYLOADS TESTED", f"{stats.payloads} / {stats.payload_pool or 'unknown'}", ""),
-        ]
         unverified_count = len(self._unverified_findings())
-        if unverified_count:
-            header.append(
-                (
-                    "UNVERIFIED EVIDENCE",
-                    f"{unverified_count} (not confirmed findings)",
-                    bcolors.GREY,
-                )
-            )
         lead_count = len(getattr(self, "leads", []) or [])
-        if lead_count:
-            header.append(
-                (
-                    "UNVERIFIED LEADS",
-                    f"{lead_count} (not counted as findings)",
-                    bcolors.GREY,
-                )
-            )
-        header_width = max(len(label) for label, _, _ in header)
-        for label, value, style in header:
-            reset = bcolors.ENDC if style else ""
-            console.raw(
-                f"  {bcolors.DIM}{label.rjust(header_width)}{bcolors.ENDC}  "
-                f"{style}{value}{reset}"
-            )
+        confirmed_style = (
+            f"{bcolors.FAIL}{bcolors.BOLD}" if confirmed else bcolors.GREY
+        )
+        segments = [
+            f"{confirmed_style}{confirmed} confirmed{bcolors.ENDC}",
+            f"{unverified_count} unverified",
+            f"{lead_count} leads",
+            f"{stats.requests:,} req",
+            f"{stats.payloads} payloads",
+            f"{fmt_duration(stats.elapsed)}",
+            f"Detector failures: {stats.analyzer_errors}",
+        ]
+        console.raw(
+            f"  {bcolors.DIM}{' · '.join(segments)}{bcolors.ENDC}"
+        )
         console.raw("")
-        return total
+        return confirmed
 
     def _summary_rows(self) -> List[Tuple[str, str]]:
         stats = self.stats
@@ -304,6 +274,7 @@ class SummaryMixin:
         console.raw("")
         console.raw(f"{bcolors.BOLD}XSS findings{bcolors.ENDC}")
         ordered = {"confirmed": 0, "high": 1, "medium": 2, "low": 3}
+        verbose = bool(getattr(console, "verbose", False))
         for finding in sorted(
             reported, key=lambda item: ordered.get(item.confidence, 9)
         ):
@@ -317,10 +288,23 @@ class SummaryMixin:
                 f"  {colour}[{finding.confidence.upper()}]{bcolors.ENDC} "
                 f"{finding.kind} - {finding.parameter} ({finding.method})"
             )
-            console.raw(
-                f"      {truncate(finding.url, 150)}  "
-                f"{bcolors.DIM}id={finding.finding_id}{bcolors.ENDC}"
-            )
+            if verbose:
+                console.raw(
+                    f"      {truncate(finding.url, 150)}  "
+                    f"{bcolors.DIM}id={finding.finding_id}{bcolors.ENDC}"
+                )
+            else:
+                payload_inline = " ".join(str(finding.payload or "").split())
+                poc_status = str(getattr(finding, "poc_status", "") or "")
+                details = []
+                if payload_inline:
+                    details.append(truncate(payload_inline, 72))
+                if poc_status:
+                    details.append(f"PoC {poc_status.upper()}")
+                details.append(f"id={finding.finding_id}")
+                console.raw(
+                    f"      {bcolors.DIM}{' · '.join(details)}{bcolors.ENDC}"
+                )
 
     def _print_unverified_section(self) -> None:
         """Compact list of unconfirmed evidence (never presented as findings)."""

@@ -131,6 +131,7 @@ class Console:
         self._status_stop = threading.Event()
         self._status_enabled = (not quiet) and sys.stdout.isatty()
         self.counts: Counter = Counter()
+        self._phase_no = 0
         self._log_path: Optional[Path] = None
         self._events_path: Optional[Path] = Path(events_file) if events_file else None
         self._events_error_reported = False
@@ -264,13 +265,22 @@ class Console:
         )
 
     def rule(self, text: str = "", *, important: bool = True) -> None:
-        """Styled section header."""
+        """Numbered minimal phase header: ``01  TITLE .........``."""
         if self.quiet:
             return
-        if _ui is not None:
-            line = _ui.rule(text, width=self._width() - 1)
+        self._phase_no += 1
+        width = max(24, self._width() - 1)
+        title = text.upper().strip()
+        if not title:
+            line = f"{bcolors.DIM}{'-' * width}{bcolors.ENDC}"
         else:
-            line = f"-- {text.upper()} ".ljust(self._width(), "-")
+            label = f"{self._phase_no:02d}  {title}"
+            dots = "." * max(3, width - len(label) - 1)
+            line = (
+                f"{bcolors.FAIL}{bcolors.BOLD}{self._phase_no:02d}{bcolors.ENDC}"
+                f"  {bcolors.BOLD}{title}{bcolors.ENDC} "
+                f"{bcolors.DIM}{dots}{bcolors.ENDC}"
+            )
         self._emit("raw", line, important=True)
 
     def _wrap(self, message: str, width: int) -> str:
@@ -289,6 +299,11 @@ class Console:
         if self.quiet and not important:
             return
         if level == "debug" and not self.verbose:
+            return
+        # Minimal default posture: routine info chatter is verbose-only.
+        # Warnings, errors, phase completions (ok) and important lines
+        # always show.
+        if level == "info" and not important and not self.verbose:
             return
         width = self._width()
         prefix = self._prefix(level)
@@ -353,9 +368,10 @@ class Console:
     def finding(self, finding: Finding) -> None:
         """Display an actionable finding report in console.
 
-        Full blocks are reserved for confirmed findings (and everything in
-        verbose mode); unconfirmed medium/high evidence gets a compact
-        one-line notice so live output stays trustworthy and scannable.
+        Minimal posture: confirmed findings render as a compact three-line
+        block (severity line, inline payload, evidence/PoC line); verbose
+        mode expands to the full block.  Unconfirmed medium/high evidence
+        gets a one-line notice so live output stays trustworthy.
         """
         confidence = finding.confidence or "low"
         confidence_style = {
@@ -374,6 +390,37 @@ class Console:
                 f"id={finding.finding_id}",
                 important=True,
             )
+            return
+        if confidence == "confirmed" and not self.verbose:
+            poc_status = str(getattr(finding, "poc_status", "") or "")
+            poc_type = str(getattr(finding, "poc_type", "") or "")
+            parts = []
+            if finding.context:
+                parts.append(f"context {finding.context}")
+            if finding.evidence:
+                parts.append(truncate(finding.evidence, 70))
+            if poc_status:
+                parts.append(
+                    f"PoC {poc_status.upper()}" + (f" ({poc_type})" if poc_type else "")
+                )
+            if finding.finding_id:
+                parts.append(f"id {finding.finding_id}")
+            payload_inline = " ".join(str(finding.payload or "").split())
+            lines = [
+                f"{confidence_style}[CONFIRMED]{bcolors.ENDC} "
+                f"{bcolors.BOLD}{finding.kind}{bcolors.ENDC} — "
+                f"{finding.parameter} ({finding.method})",
+            ]
+            if payload_inline:
+                lines.append(
+                    f"{bcolors.DIM}{truncate(payload_inline, 100)}{bcolors.ENDC}"
+                )
+            lines.append(
+                f"{bcolors.GREY}{' · '.join(parts)}{bcolors.ENDC}"
+                if parts
+                else f"{bcolors.DIM}{truncate(finding.url, 120)}{bcolors.ENDC}"
+            )
+            self._emit("ok", "\n".join(lines), important=True)
             return
         lines = [
             f"{bcolors.BOLD}{finding.kind}{bcolors.ENDC}  "
@@ -426,35 +473,29 @@ BANNER_ASCII = r"""
 """
 
 
+BANNER_SKULL = r"""
+   .--==--.
+  / _  _ \
+  | (o)(o) |
+  \  \/  /
+   '-__-'
+"""
+
+
 def banner(console: Optional[Console] = None) -> None:
-    """Print the stylized XOXSS header art."""
-    art = BANNER_UNICODE
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        art.encode(encoding)
-    except (UnicodeEncodeError, LookupError):
-        art = BANNER_ASCII
-
-    painted = _ui.paint_ramp(art) if _ui is not None else None
-    if painted is None:
-        if art is BANNER_ASCII:
-            painted = f"{bcolors.OKCYAN}{art}{bcolors.ENDC}"
-        else:
-            painted = art.replace("█", f"{bcolors.OKCYAN}█{bcolors.ENDC}").replace(
-                "╗", f"{bcolors.OKCYAN}╗{bcolors.ENDC}"
-            )
-
-    subtitle = (
-        f"  {bcolors.BOLD}{bcolors.OKCYAN}{APP_NAME}{bcolors.ENDC}"
-        f"{bcolors.DIM}  |  Advanced Automated XSS Scanner  |  v{VERSION}{bcolors.ENDC}"
+    """Print the minimal XOXSS header: skull mark + wordmark, one rule."""
+    grey = bcolors.GREY
+    skull = BANNER_SKULL.strip("\n").splitlines()
+    title = (
+        f"{bcolors.FAIL}{bcolors.BOLD}{APP_NAME}{bcolors.ENDC} "
+        f"{bcolors.BOLD}ADVANCED XSS SCANNER{bcolors.ENDC}"
     )
-    meta = (
-        f"  {bcolors.DIM}Context-Aware  |  Browser-Verified  |  Smart Payloads  |  {CODENAME.capitalize()}{bcolors.ENDC}"
-    )
-    if _ui is not None and _ui.enabled():
-        underline = _ui.rule("", width=54)
-        meta = f"{meta}\n  {underline}"
-    text = f"{painted}\n{subtitle}\n{meta}"
+    meta = f"{bcolors.DIM}v{VERSION} · AUTHORIZED TARGETS ONLY{bcolors.ENDC}"
+    lines: List[str] = []
+    for index, skull_line in enumerate(skull):
+        suffix = title if index == 1 else meta if index == 2 else ""
+        lines.append(f"{grey}{skull_line}{bcolors.ENDC}   {suffix}".rstrip())
+    text = "\n".join(lines)
     if console is not None:
         console.raw(text)
     else:
