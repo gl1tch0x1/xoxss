@@ -1574,6 +1574,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             )
             self.state.findings = [item.to_dict() for item in self.findings]
             self.state.save(force=True)
+            # In-place upgrade: keep the candidate DB + PoC record in sync
+            # (lifecycle/confidence/oob evidence changed after recording).
+            self._record_candidate_db(finding)
+            self._generate_poc_record(finding)
             self.console.finding(finding)
             return
         blind_point = InjectionPoint(

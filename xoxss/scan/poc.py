@@ -19,6 +19,7 @@ as ``inconclusive``, never ``rejected``.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from contextlib import suppress
 from typing import Any, Dict, Optional, Tuple
@@ -100,9 +101,13 @@ class PocMixin:
             str(name).lower() in _AUTH_HEADER_NAMES for name in headers
         ):
             return POC_TYPE_REQUEST_TEMPLATE
-        if finding.poc_url or finding.method.upper() == "GET":
+        if (finding.method or "GET").upper() in ("GET", "HEAD") and finding.poc_url:
             return POC_TYPE_URL
-        return POC_TYPE_INSTRUCTIONS
+        if (finding.method or "GET").upper() in ("GET", "HEAD"):
+            return POC_TYPE_URL
+        # Non-GET reproduction needs a submitted request, not navigation:
+        # issue a sanitized request template instead of a fake URL PoC.
+        return POC_TYPE_REQUEST_TEMPLATE
 
     def _poc_instructions(self, finding: Finding) -> str:
         if finding.oob:
@@ -177,7 +182,21 @@ class PocMixin:
 
     # -- validation -------------------------------------------------------------
 
-    def _fresh_poc_url(self, finding: Finding, fresh_payload: str) -> Tuple[str, str]:
+    _RECONSTRUCTABLE_SOURCES = ("query", "form", "api", "path", "fragment")
+
+    def _fresh_poc_url(
+        self, finding: Finding, fresh_payload: str, old_token: str = "", fresh_token: str = ""
+    ) -> Tuple[str, str]:
+        # Stage-built PoC URLs (DOM dispatch, clobbering, gadgets) embed the
+        # payload in source-specific places (fragment, route, probe URL)
+        # that poc_for_point reconstruction cannot reproduce.  For those,
+        # swap the marker inside the existing reproduction URL instead.
+        if finding.poc_url and (finding.source or "") not in self._RECONSTRUCTABLE_SOURCES:
+            from urllib.parse import quote, unquote
+
+            decoded = unquote(finding.poc_url)
+            swapped = freshen_payload(decoded, old_token, fresh_token)
+            return quote(swapped, safe=":/?&=%#@+"), ""
         point = InjectionPoint(
             url=finding.url,
             method=(finding.method or "GET").upper(),
@@ -198,6 +217,9 @@ class PocMixin:
         pool = getattr(self, "pool", None)
         if pool is None or getattr(self.args, "no_browser", False):
             return POC_INCONCLUSIVE, "", "browser unavailable"
+        scope = getattr(self, "scope", None)
+        if scope is not None and not scope.in_scope(finding.url):
+            return POC_INCONCLUSIVE, "", "finding URL is outside the configured scope"
         try:
             async with pool.borrow(timeout=30.0) as engine:
                 metadata = str(
@@ -255,7 +277,7 @@ class PocMixin:
         fresh_token = unique_token("poc")
         fresh_payload = freshen_payload(finding.payload or "", old_token, fresh_token)
         try:
-            fresh_url, _command = self._fresh_poc_url(finding, fresh_payload)
+            fresh_url, _command = self._fresh_poc_url(finding, fresh_payload, old_token, fresh_token)
         except Exception as exc:
             fresh_url = ""
             self.console.debug(f"PoC URL reconstruction failed for {finding.finding_id}: {exc}")
@@ -360,13 +382,11 @@ class PocMixin:
                     db.record_attempt(finding_id, LIFECYCLE_INCONCLUSIVE, "revalidation inconclusive")
 
     def _finding_from_db_row(self, row: Dict[str, Any]) -> Optional[Finding]:
-        import json as _json
-
         raw = row.get("finding_json") or ""
         data: Dict[str, Any] = {}
         if raw:
             try:
-                parsed = _json.loads(raw)
+                parsed = json.loads(raw)
                 if isinstance(parsed, dict):
                     data = parsed
             except Exception:

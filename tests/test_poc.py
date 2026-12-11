@@ -178,6 +178,101 @@ def test_poc_validation_without_browser_is_inconclusive(tmp_path: Path) -> None:
     assert finding.confidence == "confirmed"
 
 
+def test_dom_source_poc_validates_via_url_substitution(tmp_path: Path) -> None:
+    """Stage-built PoC URLs (fragment/DOM) must freshen in place, not rebuild."""
+    scanner = _scanner(tmp_path)
+    engine = _FakeEngine(executed=True)
+    scanner.pool = _FakePool(engine)  # type: ignore[assignment]
+    scanner.args.no_browser = False
+    finding = _confirmed(
+        tmp_path,
+        kind="DOM XSS (runtime sink)",
+        url="http://127.0.0.1:9/dom-page",
+        source="dom",
+        poc_url="http://127.0.0.1:9/dom-page#oldtoken99",
+    )
+    assert scanner.add_finding(finding) is True
+    assert finding.poc_type == "url"
+    asyncio.run(scanner._validate_pending_pocs())
+    assert finding.poc_status == POC_VERIFIED
+    navigated = engine.navigated[-1]
+    assert "oldtoken99" not in navigated
+    assert navigated.startswith("http://127.0.0.1:9/dom-page#")
+
+
+def test_post_finding_gets_request_template_not_url_poc(tmp_path: Path) -> None:
+    scanner = _scanner(tmp_path)
+    finding = _confirmed(tmp_path, method="POST", poc_url="http://127.0.0.1:9/submit")
+    scanner._generate_poc_record(finding)
+    assert finding.poc_type == "request_template"
+    assert finding.poc_status == "generated"
+
+
+def test_poc_validation_respects_scope(tmp_path: Path) -> None:
+    scanner = _scanner(tmp_path)
+    engine = _FakeEngine(executed=True)
+    scanner.pool = _FakePool(engine)  # type: ignore[assignment]
+    scanner.args.no_browser = False
+    finding = _confirmed(
+        tmp_path,
+        url="http://127.0.0.1:9/search?q=hello",
+        poc_url="http://127.0.0.1:9/search?q=oldtoken99",
+    )
+    # Restrict scope to a different host so the finding URL is out of scope.
+    from xoxss.core.scope import Scope
+
+    scanner.scope = Scope("http://example.test/")
+    assert scanner.add_finding(finding) is True
+    asyncio.run(scanner._validate_pending_pocs())
+    assert finding.poc_status == POC_INCONCLUSIVE
+    assert engine.navigated == []
+
+
+def test_oob_upgrade_syncs_database_and_poc(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    scanner = _scanner(tmp_path)
+    blind = _confirmed(
+        tmp_path,
+        kind="Blind XSS (DNS callback)",
+        confidence="high",
+        payload="blind-payload",
+        subkey="oob:marker123",
+        poc_url="",
+    )
+    assert scanner.add_finding(blind) is True
+    assert scanner.finding_db is not None
+    assert scanner.finding_db.get_finding(blind.finding_id)["lifecycle"] == "pending_validation"
+
+    registration = SimpleNamespace(
+        url="http://127.0.0.1:9/comment",
+        method="POST",
+        parameter="comment",
+        payload="blind-payload",
+        callback="https://oob.example/marker123",
+    )
+    scanner.oob = SimpleNamespace(  # type: ignore[assignment]
+        registrations={"marker123": registration},
+        source=SimpleNamespace(name="fake-oob"),
+    )
+    hit = SimpleNamespace(
+        marker="marker123",
+        protocol="http",
+        raw="{}",
+        remote_address="203.0.113.9",
+        timestamp="2026-12-11T00:00:00Z",
+        full_id="marker123.oob.example",
+        source="fake-oob",
+    )
+    scanner._confirm_oob(hit)
+
+    assert blind.confidence == "confirmed"
+    row = scanner.finding_db.get_finding(blind.finding_id)
+    assert row is not None and row["lifecycle"] == "confirmed" and row["confidence"] == "confirmed"
+    poc = scanner.finding_db.poc_for_finding(blind.finding_id)
+    assert poc is not None and poc["poc_type"] == "instructions"
+
+
 def test_revalidation_upgrades_due_candidate(tmp_path: Path) -> None:
     scanner = _scanner(tmp_path)
     engine = _FakeEngine(executed=True)

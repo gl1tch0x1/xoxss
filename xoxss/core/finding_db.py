@@ -24,6 +24,7 @@ request headers are not persisted here.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import uuid
@@ -240,9 +241,7 @@ class FindingDB:
                 (fid,),
             ).fetchone()
             payload_json = finding.to_dict()
-            import json as _json
-
-            payload_text = _json.dumps(payload_json, ensure_ascii=False, default=str)
+            payload_text = json.dumps(payload_json, ensure_ascii=False, default=str)
             if row is None:
                 conn.execute(
                     "INSERT INTO findings (finding_id, kind, url, parameter, method, source,"
