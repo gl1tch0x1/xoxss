@@ -892,9 +892,10 @@ def build_parser(
         default=None,
         metavar="LEVEL",
         help=(
-            "only include findings at or above this confidence level in "
-            "reports (low, medium, high, confirmed); collection and exit-code "
-            "behavior are unaffected"
+            "include unconfirmed evidence at or above this confidence level "
+            "in reports as a diagnostic opt-in (low, medium, high, confirmed); "
+            "by default reports contain confirmed findings only. Collection "
+            "and exit-code behavior are unaffected"
         ),
     )
     output.add_argument(
@@ -912,6 +913,22 @@ def build_parser(
         "--replay",
         metavar="FINDING_ID",
         help="re-run one finding from a previous JSON report (one request + one browser check)",
+    )
+    output.add_argument(
+        "--list-findings",
+        action="store_true",
+        help="list candidate findings from the local finding database (lifecycle + PoC status) and exit",
+    )
+    output.add_argument(
+        "--finding-id",
+        metavar="ID",
+        help="filter --list-findings to one finding id (prefix match) with validation history",
+    )
+    output.add_argument(
+        "--revalidate-limit",
+        type=int,
+        default=10,
+        help="maximum pending/inconclusive database candidates revalidated per scan (default: 10)",
     )
     output.add_argument(
         "--replay-report",

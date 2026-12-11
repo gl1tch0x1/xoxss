@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict
 
-from xoxss.reports.common import APP_NAME, VERSION, iter_report_findings, iter_report_leads, now_iso
+from xoxss.reports.common import APP_NAME, VERSION, iter_report_findings, iter_report_leads, iter_report_unverified, now_iso
 
 if TYPE_CHECKING:
     from xoxss.scanner import XSSScanner
@@ -160,7 +160,11 @@ def report_payload(scanner: XSSScanner) -> Dict[str, Any]:
         "graphql": scanner.graphql_endpoints,
         "blind_markers": list(scanner.blind_markers)[:500],
         "findings": [finding.to_dict() for finding in iter_report_findings(scanner)],
-        "findings_total": len(getattr(scanner, "findings", []) or []),
+        "findings_total": len(iter_report_findings(scanner)),
+        # Unconfirmed medium/high evidence, explicitly separated from the
+        # confirmed findings above (strict normal reporting).
+        "unverified_evidence": [finding.to_dict() for finding in iter_report_unverified(scanner)],
+        "unverified_total": len(iter_report_unverified(scanner)),
         # Unverified low-confidence candidates, kept apart from findings so
         # consumers never mistake inert reflections / static pattern hits for
         # actionable vulnerabilities.

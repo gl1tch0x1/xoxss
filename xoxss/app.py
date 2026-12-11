@@ -116,6 +116,86 @@ def _print_requested_listing(args: argparse.Namespace) -> Optional[int]:
     return None
 
 
+def _run_findings_inspector(args: argparse.Namespace, console: Console) -> int:
+    """List candidate findings from the local finding database.
+
+    Normal scan reports contain confirmed findings only; this inspector is
+    the diagnostic view over the full lifecycle (pending/inconclusive/
+    rejected/expired candidates, PoC state, validation history).
+    """
+    from xoxss.core.finding_db import FindingDB
+
+    state_dir = Path(getattr(args, "state_dir", None) or ".xoxss")
+    db_path = state_dir / "temp" / "findings.db"
+    if not db_path.is_file():
+        console.info(f"No finding database found at {db_path} — run a scan first.")
+        return 0
+    db = FindingDB(str(db_path))
+    wanted = str(getattr(args, "finding_id", "") or "").strip().lower()
+    if wanted:
+        matches = [
+            row
+            for row in db.list_findings(limit=5000)
+            if str(row.get("finding_id") or "").lower().startswith(wanted)
+        ]
+        if not matches:
+            console.error(f"No finding matches '{wanted}' in {db_path}")
+            return 1
+        for row in matches:
+            fid = str(row.get("finding_id") or "")
+            console.rule(f"finding {fid}")
+            console.info(f"Kind       : {row.get('kind')}")
+            console.info(f"URL        : {row.get('url')}")
+            console.info(
+                f"Parameter  : {row.get('parameter')} ({row.get('method')})"
+            )
+            console.info(
+                f"Confidence : {row.get('confidence')} (evidence level "
+                f"{row.get('evidence_level')}, {row.get('evidence_state')})"
+            )
+            console.info(f"Lifecycle  : {row.get('lifecycle')}")
+            console.info(f"First seen : {row.get('first_seen')}")
+            console.info(f"Validated  : {row.get('last_validated') or 'never'}")
+            poc = db.poc_for_finding(fid)
+            if poc:
+                console.info(
+                    f"PoC        : {poc.get('status')} ({poc.get('poc_type')}), "
+                    f"attempts {poc.get('attempts')}"
+                )
+                if poc.get("reproduction_url"):
+                    console.info(f"PoC URL    : {poc['reproduction_url']}")
+            else:
+                console.info("PoC        : not generated (finding not confirmed)")
+            history = db.history(fid)
+            if history:
+                console.info("Validation history:")
+                for event in history:
+                    console.raw(
+                        f"  {event.get('created_at')} {event.get('event')}: "
+                        f"{event.get('from_state') or '-'} -> {event.get('to_state') or '-'} "
+                        f"{event.get('detail') or ''}".rstrip()
+                    )
+        return 0
+    counts = db.counts()
+    if not counts:
+        console.info(f"No candidates recorded in {db_path} yet.")
+        return 0
+    console.rule("finding database")
+    console.info(
+        "Lifecycle counts: "
+        + ", ".join(f"{state}={count}" for state, count in sorted(counts.items()))
+    )
+    for row in db.list_findings(limit=200):
+        poc = db.poc_for_finding(str(row.get("finding_id") or ""))
+        poc_note = f" poc={poc.get('status')}" if poc else ""
+        console.raw(
+            f"  [{row.get('lifecycle')}] [{str(row.get('confidence') or '').upper()}] "
+            f"{row.get('kind')} - {row.get('parameter')} ({row.get('method')}) "
+            f"{str(row.get('url') or '')[:110]}{poc_note} id={row.get('finding_id')}"
+        )
+    return 0
+
+
 def _check_inputs(args: argparse.Namespace, console: Console) -> Optional[int]:
     """Validate callback, encoder and OOB combinations."""
     if args.blind:
@@ -427,6 +507,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if getattr(args, "doctor", False):
         return run_doctor(console, args)
+    if getattr(args, "list_findings", False):
+        return _run_findings_inspector(args, console)
     if not args.quiet:
         _clear_screen()
         banner(console)

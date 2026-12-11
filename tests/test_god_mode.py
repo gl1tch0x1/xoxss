@@ -60,6 +60,7 @@ OPERATOR_FLAGS: frozenset[str] = frozenset({
     "insecure",  # TLS verification stays on
     "keep_payloads",
     "list_encoders",
+    "list_findings",  # mode selector: database inspector, not a capability
     "list_payload_catalog",
     "list_payloads",
     "list_tampers",

@@ -14,6 +14,7 @@ from xoxss.reports.common import (
     fmt_duration,
     iter_report_findings,
     iter_report_leads,
+    iter_report_unverified,
     now_iso,
     truncate,
 )
@@ -140,6 +141,7 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             _card("GraphQL", len(scanner.graphql_endpoints)),
             _card("XSS Findings", len(iter_report_findings(scanner))),
             _card("Unverified leads", len(iter_report_leads(scanner))),
+            _card("Unverified evidence", len(iter_report_unverified(scanner))),
         ]
     )
 
@@ -588,6 +590,29 @@ def write_html_report(path: Path, scanner: XSSScanner) -> None:  # noqa: C901
             "<table><thead><tr><th>Confidence</th><th>Type</th><th>Parameter</th>"
             "<th>URL</th><th>Why unverified</th></tr></thead>"
             "<tbody>" + "".join(lead_rows) + "</tbody></table>"
+        )
+
+    if iter_report_unverified(scanner):
+        un_rows = []
+        for item in iter_report_unverified(scanner):
+            un_rows.append(
+                "<tr>"
+                f'<td><span class="badge {html_lib.escape(item.confidence)}">'
+                f"{html_lib.escape(item.confidence)}</span></td>"
+                f"<td>{html_lib.escape(item.kind)}</td>"
+                f"<td><code>{html_lib.escape(item.parameter)}</code></td>"
+                f"<td><code>{html_lib.escape(truncate(item.url, 300))}</code></td>"
+                f"<td>{html_lib.escape(truncate(item.detail or item.evidence, 300))}</td>"
+                "</tr>"
+            )
+        content_parts.append(
+            "<h2>Unverified Evidence</h2>"
+            "<p>Medium/high-confidence candidates with supporting evidence but "
+            "no execution-grade confirmation. They are <strong>not</strong> "
+            "confirmed findings and are excluded from the findings count above.</p>"
+            "<table><thead><tr><th>Confidence</th><th>Type</th><th>Parameter</th>"
+            "<th>URL</th><th>Evidence</th></tr></thead>"
+            "<tbody>" + "".join(un_rows) + "</tbody></table>"
         )
 
     if not content_parts:

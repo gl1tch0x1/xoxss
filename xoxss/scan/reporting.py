@@ -79,20 +79,46 @@ class ReportingMixin:
 
     @property
     def report_findings(self) -> List[Finding]:
-        """Findings visible in reports after the optional confidence floor.
+        """Findings visible in normal reports.
 
-        ``--min-confidence`` filters report output only — collection, dedupe,
-        stats and ``--fail-on`` exit behavior still see every finding.
+        Strict rule: normal output contains only *confirmed* vulnerabilities.
+        ``--min-confidence`` is the explicit diagnostic opt-in: passing
+        ``low`` (or a medium/high floor) includes unconfirmed evidence in
+        reports, clearly separated from confirmed findings by confidence.
+        Collection, dedupe, stats and ``--fail-on`` still see every finding.
         """
         floor_name = str(getattr(self.args, "min_confidence", "") or "").strip().lower()
-        if floor_name in ("", "any", "low"):
-            return self.findings
+        if floor_name == "":
+            return [
+                finding
+                for finding in self.findings
+                if str(finding.confidence or "").lower() == "confirmed"
+            ]
+        if floor_name in ("any", "low"):
+            return list(self.findings)
         floor = CONFIDENCE_RANK.get(floor_name, 0)
+        if floor <= 0:
+            return [
+                finding
+                for finding in self.findings
+                if str(finding.confidence or "").lower() == "confirmed"
+            ]
         return [
             finding
             for finding in self.findings
             if CONFIDENCE_RANK.get(str(finding.confidence or "low").lower(), 0) >= floor
         ]
+
+    @property
+    def report_unverified(self) -> List[Finding]:
+        """Unconfirmed evidence excluded from normal findings output.
+
+        These are medium/high candidates with supporting evidence but no
+        execution-grade confirmation; reports surface them in a separate,
+        explicitly labelled section — never as confirmed vulnerabilities.
+        """
+        reported_ids = {id(finding) for finding in self.report_findings}
+        return [finding for finding in self.findings if id(finding) not in reported_ids]
 
 
     def write_reports(self) -> None:

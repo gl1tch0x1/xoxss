@@ -138,6 +138,12 @@ class Finding:
     evidence_state: str = ""   # hypothesis/reflected/context_viable/execution_observed/confirmed/...
     evidence_level: int = -1   # 0-4; -1 means derive from confidence
     root_cause_key: str = ""
+    # Validation/PoC mirrors (additive).  The finding database
+    # (xoxss.core.finding_db) is the authoritative lifecycle store; these
+    # fields carry the current snapshot into reports and console output.
+    validated_at: str = ""
+    poc_type: str = ""    # url | instructions | request_template
+    poc_status: str = ""  # generated | validation_pending | verified | inconclusive | failed | expired
 
     def __post_init__(self) -> None:
         if not isinstance(self.request, dict):

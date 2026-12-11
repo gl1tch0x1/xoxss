@@ -342,8 +342,20 @@ Confidence model (drives `--fail-on`, `--fail-on-findings` and SARIF severity):
 |---|---|
 | `confirmed` | The marker executed or produced an observed dialog in a browser, or an out-of-band callback answered with the blind-XSS marker. |
 | `high` | Payload reflected unescaped in an executable, browser-renderable document context (browser verification unavailable or disabled), or a payload persisted and re-rendered for stored XSS. |
-| `medium` | A browser was available and the candidate passed the execution gate but did not execute, or a header reflection survived unescaped (browser verification needs a proxy, so it stays below `high`). |
-| `low` | Reflected but not executable or not browser-executable markup (JSON/XML/binary, `text/plain`, comment, textarea), a static DOM candidate, an un-verified external-tool claim, or a DOM sink that was reached without executing. Reflection leads require `--report-reflections`. |
+| `medium` | Strong HTTP evidence without execution proof: stored payload persisted in an executable context, dangling-markup attribute capture, unproven CSP-gadget or served-upload evidence. |
+| `low` | Reflected but not executable or not browser-executable markup (JSON/XML/binary, `text/plain`, comment, textarea), a reflection a browser loaded without executing, a static DOM candidate, a JS secret pattern hit, an un-verified external-tool claim, or a DOM sink that was reached without executing. Reflection leads require `--report-reflections`. |
+
+**Strict reporting.** Normal reports (JSON `findings`, HTML/Markdown tables, SARIF,
+console summary counts) contain **confirmed findings only**. Medium/high evidence is
+reported in a separate, labelled `unverified_evidence` channel; pass
+`--min-confidence low|medium|high` to include it in the main findings list as a
+diagnostic opt-in. Candidates (findings and low leads) are tracked in a local SQLite
+candidate database (`<state-dir>/temp/findings.db`) with a validation lifecycle
+(`detected → pending_validation → validating → confirmed|inconclusive|rejected|expired`);
+inspect it with `--list-findings [--finding-id <prefix>]`. PoCs are generated only for
+confirmed findings and URL PoCs are independently re-executed with a fresh marker
+before being marked `verified` (`poc_status` in reports); stored/blind/authenticated
+findings carry reproduction instructions or sanitized request templates instead.
 
 **Evidence policy.** A finding is only raised on real evidence: the payload
 survived unescaped in an executable context, executed in a browser, was
@@ -351,10 +363,12 @@ persisted and re-rendered, or its out-of-band marker was answered. A blind
 probe that was merely *sent* never produces a finding; polyglot payloads must
 be executable, not just reflected; header injections must be executable; and
 third-party tools (`dalfox`/`nuclei`/`kxss`/`wfuzz`) ship as `low` + `unverified` because
-XOXSS did not confirm them itself. Every finding carries a reproduction proof:
-`poc_url` (a ready-to-open URL for GET injection points) or `poc_command` (a
-`curl` one-liner for POST / header / cookie points). The PoC embeds only the
-injected parameter — no cookies or session data.
+XOXSS did not confirm them itself. Confirmed findings carry a typed PoC
+(`poc_type`/`poc_status`): a ready-to-open `poc_url` for GET injection points
+(independently re-verified with a fresh marker before it is marked verified),
+sanitized request templates for authenticated findings, or reproduction
+instructions for stored/blind findings. PoCs embed only the injected
+parameter — no cookies or session data.
 
 ## Requirements
 

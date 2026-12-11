@@ -113,7 +113,10 @@ def test_scanner_run_and_reports(
     assert len(reports) == 1
     report = json.loads(reports[0].read_text(encoding="utf-8"))
     assert report["verification"]["browser_requested"] is False
-    assert bool(report["findings"]) is expect_finding
+    # Strict normal reporting: top-level findings are confirmed only; the
+    # HTTP-evidence detection for this case lives in unverified_evidence.
+    assert bool(report["findings"] or report.get("unverified_evidence")) is expect_finding
+    assert report["findings_total"] == len(report["findings"])
 
 
 class _FakeVuln:

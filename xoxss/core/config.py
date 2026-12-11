@@ -136,6 +136,9 @@ class ScanConfig:
     fuzz: Optional[bool] = None
     fuzz_targets: int = 8
     fuzz_hosts: int = 4
+    revalidate_limit: int = 10
+    list_findings: bool = False
+    finding_id: str = ""
     fuzz_words: int = 100
     fuzz_budget: int = 400
     fuzz_param_targets: int = 25

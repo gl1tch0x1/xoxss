@@ -309,6 +309,7 @@ from xoxss.utils.console import (
     unique_token,
 )
 from xoxss.core.http import HttpEngine, HttpResponse, SENSITIVE_HEADERS, USER_AGENT
+from xoxss.core.finding_db import FindingDB
 from xoxss.core.state import StateStore
 # Re-exported for ``xoxss.app`` and the CLI; the implementation lives in
 # :mod:`xoxss.replay` so this 6k-line module stays focused on scanning.
@@ -323,6 +324,7 @@ from xoxss.scan.browser_verify import BrowserVerifyMixin
 from xoxss.scan.discovery import DiscoveryMixin
 from xoxss.scan.dom_surface import DomSurfaceMixin
 from xoxss.scan.header_probes import HeaderProbeMixin
+from xoxss.scan.poc import PocMixin
 from xoxss.scan.probe import ProbeMixin
 from xoxss.scan.recon_ops import ReconMixin
 from xoxss.scan.reporting import ReportingMixin
@@ -367,7 +369,7 @@ _DANGLING_CONTEXTS: frozenset[str] = frozenset({
 })
 
 
-class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfaceMixin, ProbeMixin, BrowserVerifyMixin, ReportingMixin, StoredMixin, DiscoveryMixin, HeaderProbeMixin):
+class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfaceMixin, ProbeMixin, BrowserVerifyMixin, ReportingMixin, StoredMixin, DiscoveryMixin, HeaderProbeMixin, PocMixin):
     def __init__(
         self,
         target: str,
@@ -450,6 +452,9 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 important=False,
             )
         self.state = StateStore(self.target, args.state_dir, enabled=not args.no_state, console=console)
+        # Candidate-finding database (lifecycle + PoC state); see
+        # _open_finding_db.  A DB failure must never break scanning.
+        self.finding_db = self._open_finding_db(args)
         evidence_root = Path(getattr(args, "state_dir", ".xoxss")) / "evidence"
         self.evidence_store = EvidenceStore(evidence_root, console=console)
         # Resume marker registry/run seed for deterministic correlation.
@@ -1012,6 +1017,23 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 )
             )
 
+    def _open_finding_db(self, args: Any) -> Optional[FindingDB]:
+        """Open the candidate DB (persistent under <state-dir>/temp, or
+        in-memory when checkpoint state is disabled) and sweep expired
+        candidates.  Failures degrade to no DB, never a broken scan."""
+        try:
+            db_path = (
+                ":memory:"
+                if getattr(args, "no_state", False)
+                else str(Path(getattr(args, "state_dir", ".xoxss")) / "temp" / "findings.db")
+            )
+            db = FindingDB(db_path)
+            db.expire_stale()
+            return db
+        except Exception as exc:
+            self.console.warn(f"Finding database unavailable, continuing without it: {exc}")
+            return None
+
     def _warn_about_unavailable_modules(self, args: Any) -> None:
         """Surface optional-module import failures instead of silently
         no-op'ing requested features.  Always-on subsystems (WAF
@@ -1120,6 +1142,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             if not self._stop.is_set():
                 await self._run_external_findings(urls)
                 await self._drain_oob()
+                await self._revalidate_due_candidates()
+                await self._validate_pending_pocs()
                 self.outcome = "completed"
         except asyncio.CancelledError:
             self.outcome = "cancelled"
@@ -1240,6 +1264,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.state.extra["leads"] = [lead.to_dict() for lead in restored_leads]
         self.stats.findings = len(self.findings)
         self.stats.leads = len(self.leads)
+        # Backfill the candidate DB for checkpoints written before it existed.
+        for restored in [*self.findings, *self.leads]:
+            self._record_candidate_db(restored)
+            self._generate_poc_record(restored)
         if self.state.waf:
             self.waf = WAFReport(names=list(self.state.waf))
         if self.access_bypass is not None:
@@ -3225,6 +3253,20 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         except Exception as exc:
             self.console.debug(f"Evidence bundle save failed for {getattr(finding,'finding_id','')}: {exc}")
 
+    def _record_candidate_db(
+        self, finding: Finding, *, supersedes: Optional[Finding] = None
+    ) -> None:
+        """Persist lifecycle state for an accepted candidate (best-effort)."""
+        db = getattr(self, "finding_db", None)
+        if db is None:
+            return
+        try:
+            db.record_finding(finding)
+            if supersedes is not None:
+                db.supersede(supersedes.finding_id, finding.finding_id)
+        except Exception as exc:  # pragma: no cover - DB must never break a scan
+            self.console.debug(f"Finding DB record failed for {finding.finding_id}: {exc}")
+
     def _persist_lead(self, finding: Finding) -> None:
         """Checkpoint a lead under ``state.extra['leads']`` (never findings).
 
@@ -3307,6 +3349,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             self._finding_keys.add(finding.key())
             self.stats.findings = len(self.findings)
             self.state.save(force=True)
+            self._record_candidate_db(finding, supersedes=existing)
+            self._generate_poc_record(finding)
             self._persist_finding_evidence(finding)
             self.console.event("finding", target=self.target, finding=finding.to_dict())
             self.console.finding(finding)
@@ -3319,6 +3363,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         if is_lead:
             self.leads.append(finding)
             self.stats.leads = len(self.leads)
+            self._record_candidate_db(finding)
             self._persist_lead(finding)
             self.console.debug(
                 f"Unverified lead withheld from findings ({finding.kind} on "
@@ -3329,6 +3374,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.stats.findings = len(self.findings)
         self.state.add_finding(finding)
         self.state.save(force=True)
+        self._record_candidate_db(finding)
+        self._generate_poc_record(finding)
         self._persist_finding_evidence(finding)
         self.console.event("finding", target=self.target, finding=finding.to_dict())
         self.console.finding(finding)

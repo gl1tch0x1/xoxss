@@ -351,7 +351,12 @@ class Console:
         self._emit("raw", message, important=True)
 
     def finding(self, finding: Finding) -> None:
-        """Display an actionable finding report in console."""
+        """Display an actionable finding report in console.
+
+        Full blocks are reserved for confirmed findings (and everything in
+        verbose mode); unconfirmed medium/high evidence gets a compact
+        one-line notice so live output stays trustworthy and scannable.
+        """
         confidence = finding.confidence or "low"
         confidence_style = {
             "confirmed": f"{bcolors.FAIL}{bcolors.BOLD}",
@@ -359,6 +364,17 @@ class Console:
             "medium": f"{bcolors.WARNING}",
             "low": f"{bcolors.GREY}",
         }.get(confidence, bcolors.ENDC)
+        if confidence != "confirmed" and not self.verbose:
+            self._emit(
+                "ok",
+                f"{confidence_style}[{confidence.upper()}]{bcolors.ENDC} "
+                f"{bcolors.GREY}(unconfirmed){bcolors.ENDC} {finding.kind} - "
+                f"{finding.parameter} ({finding.method}) "
+                f"{bcolors.DIM}{truncate(finding.url, 140)}{bcolors.ENDC} "
+                f"id={finding.finding_id}",
+                important=True,
+            )
+            return
         lines = [
             f"{bcolors.BOLD}{finding.kind}{bcolors.ENDC}  "
             f"{confidence_style}[{confidence.upper()}]{bcolors.ENDC}",
@@ -376,6 +392,13 @@ class Console:
             lines.append(f"{bcolors.GREY}Rationale  :{bcolors.ENDC} {finding.confidence_rationale}")
         if finding.screenshot:
             lines.append(f"{bcolors.GREY}Screenshot :{bcolors.ENDC} {finding.screenshot}")
+        poc_status = str(getattr(finding, "poc_status", "") or "")
+        if poc_status:
+            poc_type = str(getattr(finding, "poc_type", "") or "")
+            lines.append(
+                f"{bcolors.GREY}PoC        :{bcolors.ENDC} "
+                f"{poc_status.upper()}" + (f" ({poc_type})" if poc_type else "")
+            )
         if finding.poc_url:
             lines.append(f"{bcolors.GREY}PoC URL    :{bcolors.ENDC} {finding.poc_url}")
         if finding.poc_command:

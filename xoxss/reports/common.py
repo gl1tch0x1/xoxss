@@ -36,6 +36,23 @@ def iter_report_leads(scanner: Any) -> list:
     return list(getattr(scanner, "leads", []) or [])
 
 
+def iter_report_unverified(scanner: Any) -> list:
+    """Medium/high unconfirmed evidence excluded from normal findings.
+
+    Falls back to filtering ``scanner.findings`` for scanner-like objects
+    without the reporting mixin property.
+    """
+    filtered = getattr(scanner, "report_unverified", None)
+    if filtered is not None:
+        return list(filtered)
+    findings = list(getattr(scanner, "findings", []) or [])
+    return [
+        finding
+        for finding in findings
+        if str(getattr(finding, "confidence", "") or "").lower() != "confirmed"
+    ]
+
+
 __all__ = [
     "APP_NAME",
     "VERSION",
@@ -43,6 +60,7 @@ __all__ = [
     "fmt_duration",
     "iter_report_findings",
     "iter_report_leads",
+    "iter_report_unverified",
     "now_iso",
     "truncate",
 ]

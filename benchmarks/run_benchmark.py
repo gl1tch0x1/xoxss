@@ -254,7 +254,17 @@ def run_case(  # noqa: C901
                 raise ValueError("JSON report findings must be an array")
             if any(not isinstance(item, dict) for item in report_findings):
                 raise ValueError("JSON report findings must contain objects")
-            findings = report_findings
+            # Normal reports carry confirmed findings only; detection
+            # evaluation also counts the separately-labelled unverified
+            # evidence (medium/high) so TP/FP measurement stays comparable
+            # with the pre-strict-reporting baseline.  Confirmed counts are
+            # tracked separately in the result metrics.
+            unverified = payload.get("unverified_evidence") or []
+            if not isinstance(unverified, list):
+                unverified = []
+            findings = [
+                item for item in report_findings if isinstance(item, dict)
+            ] + [item for item in unverified if isinstance(item, dict)]
         except (OSError, ValueError) as exc:
             shutil.rmtree(report_dir, ignore_errors=True)
             return {
@@ -286,6 +296,9 @@ def run_case(  # noqa: C901
             "stderr": completed.stderr[-1200:],
         }
     confidence = strongest(findings)
+    confirmed_count = sum(
+        1 for f in findings if str(f.get("confidence") or "").lower() == "confirmed"
+    )
     confidence_counts: Dict[str, int] = {}
     for finding in findings:
         grade = str(finding.get("confidence") or "low")
@@ -342,6 +355,7 @@ def run_case(  # noqa: C901
         "expected": expected,
         "outcome": outcome,
         "confidence": confidence,
+        "confirmed_findings": confirmed_count,
         "confidence_counts": confidence_counts,
         "findings": len(findings),
         "kinds": sorted({str(item.get("kind") or "") for item in findings}),

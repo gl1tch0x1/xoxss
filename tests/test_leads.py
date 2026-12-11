@@ -217,6 +217,78 @@ def test_js_secret_pattern_hits_are_leads(tmp_path: Path) -> None:
     assert "AKIAIOSFODNN7EXAMPLE" not in scanner.leads[0].evidence
 
 
+def test_strict_reporting_confirmed_only_by_default(tmp_path: Path) -> None:
+    """Normal reports contain confirmed findings only (Phase 10/7.4)."""
+    scanner = _scanner(tmp_path)
+    scanner.add_finding(_finding("confirmed", "strict-conf", kind="Reflected XSS"))
+    scanner.add_finding(_finding("high", "strict-high", kind="Reflected XSS (HTTP evidence)"))
+    scanner.add_finding(_finding("medium", "strict-med", kind="Stored XSS (persistence verified)"))
+
+    assert [f.confidence for f in scanner.report_findings] == ["confirmed"]
+    assert {f.confidence for f in scanner.report_unverified} == {"high", "medium"}
+    assert len(scanner.findings) == 3  # collection still sees everything
+
+    # Explicit diagnostic opt-in via --min-confidence.
+    scanner.args.min_confidence = "low"
+    assert len(scanner.report_findings) == 3
+    assert scanner.report_unverified == []
+
+    scanner.args.min_confidence = "high"
+    assert {f.confidence for f in scanner.report_findings} == {"confirmed", "high"}
+    assert [f.confidence for f in scanner.report_unverified] == ["medium"]
+
+
+def test_console_finding_compact_for_unconfirmed(tmp_path: Path) -> None:
+    from xoxss.utils.console import Console as _Console
+
+    console = _Console(quiet=False, log_file=None)
+    lines: list[str] = []
+    console.raw = lambda message="": lines.append(str(message))  # type: ignore[method-assign]
+    console._emit = lambda kind, message, important=False: lines.append(str(message))  # type: ignore[method-assign]
+
+    unconfirmed = _finding("high", "compact-high", kind="Reflected XSS (HTTP evidence)")
+    console.finding(unconfirmed)
+    assert len(lines) == 1 and "(unconfirmed)" in lines[0]
+
+    lines.clear()
+    confirmed = _finding("confirmed", "compact-conf", kind="Reflected XSS")
+    confirmed.poc_status = "verified"
+    confirmed.poc_type = "url"
+    console.finding(confirmed)
+    block = "\n".join(lines)
+    assert "VERIFIED (url)" in block and "PoC" in block
+
+
+def test_findings_inspector_lists_lifecycle_and_poc(tmp_path: Path) -> None:
+    from argparse import Namespace
+    from types import SimpleNamespace
+    from typing import cast
+
+    from xoxss.app import _run_findings_inspector
+    from xoxss.core.finding_db import FindingDB
+
+    db_path = tmp_path / "temp" / "findings.db"
+    db = FindingDB(str(db_path))
+    finding = _finding("confirmed", "insp-1", kind="Reflected XSS")
+    db.record_finding(finding)
+    db.record_poc(
+        finding.finding_id,
+        {"poc_type": "url", "status": "verified", "reproduction_url": "http://127.0.0.1:9/x"},
+    )
+    args = cast(Namespace, SimpleNamespace(state_dir=str(tmp_path), finding_id=""))
+    console = _scanner(tmp_path).console
+    assert _run_findings_inspector(args, console) == 0
+
+    detail_args = cast(
+        Namespace,
+        SimpleNamespace(state_dir=str(tmp_path), finding_id=finding.finding_id[:8]),
+    )
+    assert _run_findings_inspector(detail_args, console) == 0
+
+    missing_args = cast(Namespace, SimpleNamespace(state_dir=str(tmp_path / "nope"), finding_id=""))
+    assert _run_findings_inspector(missing_args, console) == 0
+
+
 def test_tool_runner_times_out_a_wedged_child() -> None:
     """The deadline must cover stream collection, not just proc.wait()."""
     runner = ToolRunner(Console(quiet=True, log_file=None), timeout=30.0)
