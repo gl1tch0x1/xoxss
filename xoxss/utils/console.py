@@ -474,8 +474,19 @@ BANNER_ASCII = r"""
 
 
 def banner(console: Optional[Console] = None) -> None:
-    """Print the minimal XOXSS header: wordmark, classification, rule."""
-    title = (
+    """Print the XOXSS header: block-pixel logo with a white-to-red ramp."""
+    art = BANNER_UNICODE
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        art.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        art = BANNER_ASCII
+
+    painted = _ui.paint_ramp(art) if _ui is not None else None
+    if painted is None:
+        painted = f"{bcolors.OKCYAN}{art}{bcolors.ENDC}"
+
+    subtitle = (
         f"{bcolors.FAIL}{bcolors.BOLD}{APP_NAME}{bcolors.ENDC}  "
         f"{bcolors.BOLD}ADVANCED XSS SCANNER{bcolors.ENDC}  "
         f"{bcolors.DIM}v{VERSION}{bcolors.ENDC}"
@@ -485,7 +496,7 @@ def banner(console: Optional[Console] = None) -> None:
         underline = _ui.rule("", width=54)
     else:
         underline = f"{bcolors.DIM}{'-' * 54}{bcolors.ENDC}"
-    text = f"{title}\n{meta}\n{underline}"
+    text = f"{painted}\n{subtitle}\n{meta}\n{underline}"
     if console is not None:
         console.raw(text)
     else:
