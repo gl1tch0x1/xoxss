@@ -473,29 +473,19 @@ BANNER_ASCII = r"""
 """
 
 
-BANNER_SKULL = r"""
-   .--==--.
-  / _  _ \
-  | (o)(o) |
-  \  \/  /
-   '-__-'
-"""
-
-
 def banner(console: Optional[Console] = None) -> None:
-    """Print the minimal XOXSS header: skull mark + wordmark, one rule."""
-    grey = bcolors.GREY
-    skull = BANNER_SKULL.strip("\n").splitlines()
+    """Print the minimal XOXSS header: wordmark, classification, rule."""
     title = (
-        f"{bcolors.FAIL}{bcolors.BOLD}{APP_NAME}{bcolors.ENDC} "
-        f"{bcolors.BOLD}ADVANCED XSS SCANNER{bcolors.ENDC}"
+        f"{bcolors.FAIL}{bcolors.BOLD}{APP_NAME}{bcolors.ENDC}  "
+        f"{bcolors.BOLD}ADVANCED XSS SCANNER{bcolors.ENDC}  "
+        f"{bcolors.DIM}v{VERSION}{bcolors.ENDC}"
     )
-    meta = f"{bcolors.DIM}v{VERSION} · AUTHORIZED TARGETS ONLY{bcolors.ENDC}"
-    lines: List[str] = []
-    for index, skull_line in enumerate(skull):
-        suffix = title if index == 1 else meta if index == 2 else ""
-        lines.append(f"{grey}{skull_line}{bcolors.ENDC}   {suffix}".rstrip())
-    text = "\n".join(lines)
+    meta = f"{bcolors.DIM}AUTHORIZED TARGETS ONLY{bcolors.ENDC}"
+    if _ui is not None and _ui.enabled():
+        underline = _ui.rule("", width=54)
+    else:
+        underline = f"{bcolors.DIM}{'-' * 54}{bcolors.ENDC}"
+    text = f"{title}\n{meta}\n{underline}"
     if console is not None:
         console.raw(text)
     else:
