@@ -46,6 +46,7 @@ jobs:
           python -m xoxss --version
           python -m xoxss --list-encoders >/dev/null
           python -m xoxss --list-tampers >/dev/null
+          python -m xoxss --list-findings >/dev/null
           python -m xoxss --doctor
 
       - name: Unit tests
@@ -106,6 +107,7 @@ jobs:
           python -m xoxss --version
           python -m xoxss --list-encoders | Out-Null
           python -m xoxss --list-tampers | Out-Null
+          python -m xoxss --list-findings | Out-Null
       - name: Unit tests
         run: pytest
       - name: Coverage benchmark (HTTP-only)

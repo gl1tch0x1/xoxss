@@ -297,11 +297,14 @@ flowchart TD
     K -->|yes, browser available| M["Browser confirmation<br/>Markers, sinks, dialogs"]
     K -->|yes, unavailable| L
     M --> N{"Execution observed?"}
-    N -->|yes| O["Confirmed finding"]
+    N -->|yes| O["Confirmed finding<br/>PoC generated (validation_pending)"]
     N -->|no| L
-    O --> P["Deduplicate<br/>Checkpoint<br/>Report"]
-    L --> P
-    I --> P
+    O --> P["Deduplicate → candidate DB lifecycle<br/>Fresh-marker PoC re-execution<br/>Checkpoint + evidence bundle"]
+    L --> Q["Unverified evidence<br/>separate channel (not findings)"]
+    I --> R["Leads (opt-in)<br/>pending_validation in DB"]
+    P --> S["Per-target report directory<br/>confirmed-only normal reports"]
+    Q --> S
+    R --> S
 ```
 
 1. **Scope and discovery.** The target is normalized (`http://` is assumed for bare
@@ -332,9 +335,14 @@ flowchart TD
    The scanner checks `window.__xoxss_hits`, intercepted dialogs and instrumented
    sinks. Execution upgrades the finding to `confirmed`.
 7. **Persistence and reporting.** Findings are deduplicated by family, URL, parameter,
-   method and optional subkey, then written to the checkpoint and every requested
-   report format. A browser-confirmed runtime sink replaces the matching static
-   taint-flow lead instead of appearing beside it.
+   method and optional subkey, then written to the checkpoint, an evidence bundle,
+   and the candidate database (validation lifecycle + PoC records). Due candidates
+   are revalidated with bounded attempts/backoff, and URL PoCs for confirmed findings
+   are independently re-executed with a fresh marker before reports are written —
+   all inside one per-target directory (`<state-dir>/target_report/<target>/`).
+   Normal reports contain confirmed findings only; medium/high evidence and low
+   leads are reported in separate labelled channels. A browser-confirmed runtime
+   sink replaces the matching static taint-flow lead instead of appearing beside it.
 
 Confidence model (drives `--fail-on`, `--fail-on-findings` and SARIF severity):
 
@@ -556,8 +564,9 @@ Auto mode deliberately keeps scope narrow by default: subdomain enumeration,
 `--mass` or `--param-audit`.
 
 A confirmed finding is printed with its URL, parameter, method, payload, context and
-evidence. JSON, Markdown, HTML and SARIF files are written to `.xoxss/reports/` by
-default, with a `-latest` copy for each format.
+evidence. JSON, Markdown, HTML and SARIF files are written to the per-target
+directory `.xoxss/target_report/<target>/` by default, with a `-latest` copy for
+each format.
 
 Run `xoxss --help` for the authoritative generated reference.
 
@@ -993,23 +1002,25 @@ or nothing at all. For air-gapped environments use
 
 ## Reports and exit codes
 
-Each requested format is written as:
+Each requested format is written inside the target's directory
+(`<state-dir>/target_report/<target-slug>/` by default; `--no-target-report`
+restores the flat `<report-dir>/` layout):
 
 ```text
-<report-dir>/xoxss-<host>-<sha1(target)[:6]>-<YYYYmmdd-HHMMSS>.<ext>
-<report-dir>/xoxss-<host>-<sha1(target)[:6]>-latest.<ext>
+<target-dir>/xoxss-<host>-<sha1(target)[:6]>-<YYYYmmdd-HHMMSS>.<ext>
+<target-dir>/xoxss-<host>-<sha1(target)[:6]>-latest.<ext>
 ```
 
 | Format | Ext | Contents |
 |---|---|---|
-| JSON | `.json` | Full payload: stats, recon, OOB, analyzer results, findings. Each finding includes `finding_id`, triage fields (`status`, `assigned_to`, `triaged_at`, `notes`), the redacted `request`, `response_status`/`response_excerpt`, `sink`/`dom_path`, `oob` callback detail, `poc_url` and a copy-paste `poc_curl`. A top-level `planner` block records `enabled`, the scan `outcome`, scheduler stats (candidates, investigations, deferred reasons, duplicates) and the context-aware `test_plans` with their reasons. |
+| JSON | `.json` | Full payload: stats, recon, OOB, analyzer results, **confirmed** `findings` (+ `findings_total`), separately-labelled `unverified_evidence` (medium/high, + `unverified_total`) and low-confidence `leads` (+ `leads_total`). Each finding includes `finding_id`, triage fields (`status`, `assigned_to`, `triaged_at`, `notes`), the redacted `request`, `response_status`/`response_excerpt`, `sink`/`dom_path`, `oob` callback detail, `poc_url`, a copy-paste `poc_curl`, and PoC state (`poc_type`, `poc_status`, `validated_at`). A top-level `planner` block records `enabled`, the scan `outcome`, scheduler stats (candidates, investigations, deferred reasons, duplicates) and the context-aware `test_plans` with their reasons. |
 | Markdown | `.md` | Human-readable summary, tables with finding IDs, per-finding request/response evidence, sink, OOB callbacks and a `curl` PoC block, plus a Planner section (outcome, deferred reasons, duplicates suppressed). |
 | HTML | `.html` | Self-contained dark-theme report with cards (including planner outcome and deferred candidates), tables, a PoC column, full request/response evidence and click-to-expand screenshot evidence. |
-| SARIF | `.sarif` | SARIF v2.1.0 for code-scanning platforms. Rules derive from findings (`xoxss/reflected-xss`, …); `confirmed`/`high` → `error`, `medium` → `warning`, `low` → `note`. Rules and results carry CWE ids (`external/cwe/cwe-79` tags), secondary CWEs, a CVSS v3.1 vector/base score/severity, OWASP mapping and a stable dedupe fingerprint alongside `findingId`, `request`, `sink`, `pocUrl`, `pocCurl` and `oob` properties. |
+| SARIF | `.sarif` | SARIF v2.1.0 for code-scanning platforms. Results contain confirmed findings only by default (diagnostic `--min-confidence` opt-in aside). Rules derive from findings (`xoxss/reflected-xss`, …); `confirmed`/`high` → `error`, `medium` → `warning`, `low` → `note`. Rules and results carry CWE ids (`external/cwe/cwe-79` tags), secondary CWEs, a CVSS v3.1 vector/base score/severity, OWASP mapping and a stable dedupe fingerprint alongside `findingId`, `request`, `sink`, `pocUrl`, `pocCurl` and `oob` properties. |
 | Compliance | `.compliance.json` | Audit-evidence mapping of every finding to OWASP Top 10 2021, PCI DSS 4.0 and HIPAA Security Rule controls, with per-control counts and CWE/CVSS per finding. |
 | Collaboration | `.collab.json` | Deduplicated triage bundle: findings grouped by dedupe key with stable IDs, occurrence counts, best-confidence rollup, evidence excerpts and `status`/`assignedTo`/`notes` fields for team workflows. |
 
-Screenshots go to `<state-dir>/screenshots/` (`<token>.png`, `dom-<token>.png`) and are
+Screenshots go to the target directory's `screenshots/` (`<token>.png`, `dom-<token>.png`) and are
 linked from findings. The HTML report renders each one as a thumbnail that opens in a
 keyboard-accessible lightbox dialog (Escape or a backdrop click closes it). Only images
 inside the scanner's screenshot directory are inlined; any other path stays as escaped
@@ -1025,7 +1036,7 @@ intelligence, OpenAPI operations, OOB registrations and every analyzer list):
 ```json
 {
   "tool": "XOX$$",
-  "version": "2.0.1",
+  "version": "2.2.0",
   "target": "https://target.tld/",
   "duration_seconds": 12.34,
   "waf": ["cloudflare"],
@@ -1041,14 +1052,14 @@ intelligence, OpenAPI operations, OOB registrations and every analyzer list):
   "findings": [
     {
       "finding_id": "1a2b3c4d5e6f7890",
-      "kind": "Reflected XSS (HTTP evidence)",
+      "kind": "Reflected XSS",
       "url": "https://target.tld/search?q=...",
       "parameter": "q",
       "method": "GET",
       "payload": "<script>...</script>",
-      "evidence": "marker reflected unescaped",
-      "confidence": "high",
-      "confidence_rationale": "The payload's delimiters survived verbatim in an executable context; browser verification was disabled.",
+      "evidence": "js-executed: <marker>",
+      "confidence": "confirmed",
+      "confidence_rationale": "Direct confirmation evidence was recorded for this finding.",
       "context": "html",
       "source": "query",
       "status": "open",
@@ -1070,23 +1081,30 @@ intelligence, OpenAPI operations, OOB registrations and every analyzer list):
       "poc_url": "https://target.tld/search?q=<script>...</script>",
       "poc_curl": "curl -sk 'https://target.tld/search?q=%3Cscript%3E...'",
       "poc_command": "",
+      "poc_type": "url",
+      "poc_status": "verified",
+      "validated_at": "2026-12-11T06:19:09+00:00",
       "timestamp": "2026-11-03T10:00:00+00:00"
     }
   ]
 }
 ```
 
-Every finding carries a reproduction. `poc_url` is present on GET injection
-points as a one-click link; `poc_curl` is always populated as a copy-paste
-command for GET, POST, JSON, header and cookie points. Requests are redacted —
-cookies, `Authorization` and sensitive form/JSON keys become `[REDACTED]` so a
-report can be shared, while the injected parameter is preserved.
+Confirmed findings carry a typed reproduction (`poc_type`/`poc_status`):
+`poc_url` is present on GET injection points as a one-click link and is
+independently re-verified with a fresh marker before it is marked `verified`;
+`poc_curl` is always populated as a copy-paste command for GET, POST, JSON,
+header and cookie points. Stored/blind findings carry reproduction
+instructions and authenticated findings a sanitized request template instead
+of a URL PoC. Requests are redacted — cookies, `Authorization` and sensitive
+form/JSON keys become `[REDACTED]` so a report can be shared, while the
+injected parameter is preserved.
 
 ### Replaying a finding
 
 ```bash
-# newest report in --report-dir, match a finding id (prefix is enough)
-xoxss --replay 1a2b3c4d --replay-report .xoxss/reports/xoxss-target-latest.json
+# newest report under --report-dir / the target-report tree, match a finding id (prefix is enough)
+xoxss --replay 1a2b3c4d --replay-report .xoxss/target_report/<target>/xoxss-target-latest.json
 
 # or point at the report directory and add a fresh session
 xoxss --replay 1a2b3c4d --cookies "session=abc"
@@ -1109,11 +1127,16 @@ Redacted credentials are never replayed literally; supply your own session with
 ## State and resume
 
 ```text
-.xoxss/
+.xoxss/target_report/<target-slug>/
   state/<host>-<sha1(target)[:12]>.json    # checkpoint: scanned URLs, findings, WAF
+  temp/findings.db                         # candidate lifecycle + PoC records (SQLite)
+  evidence/<finding-id>/…                  # per-finding evidence bundles (redacted)
   screenshots/<token>.png                  # optional confirmed-finding evidence
-  reports/xoxss-<host>-<tag>-<stamp>.<ext> # timestamped + -latest copies
+  xoxss-<host>-<tag>-<stamp>.<ext>         # reports (timestamped + -latest copies)
 ```
+
+With `--no-target-report`, the same artifacts use the legacy flat layout
+(`<state-dir>/state/`, `<state-dir>/screenshots/`, `<report-dir>/…`).
 
 The checkpoint is written atomically with `os.replace` after each URL and finding
 (debounced — forced at findings, cancel and scan end). Re-running the same target
@@ -1182,9 +1205,9 @@ coordinator and target orchestrator.
 
 ```mermaid
 flowchart LR
-    CLI["cli.py and stdin"] --> SCAN["scanner.py<br/>coordinator and target orchestrator"]
-    SCAN --> CORE["core/ modules<br/>finding, scope, config, cdp_hooks, execution_oracle, http, browser, state"]
-    SCAN --> SCAN_MOD["scan/ modules<br/>injection, payloads, parameters, reflection, fuzzer"]
+    CLI["app.py CLI<br/>profiles, presets, mode dispatch"] --> SCAN["scanner.py<br/>coordinator and target orchestrator"]
+    SCAN --> CORE["core/ modules<br/>finding, finding_db, budget, scope, config, http, browser, state, evidence"]
+    SCAN --> SCAN_MOD["scan/ mixins<br/>injection, payloads, probe, planner, poc, reporting"]
     SCAN --> DETECT["detection/ modules<br/>tamper, dom, context, waf, encoders"]
     SCAN --> ANALYSIS["analysis/ modules<br/>dfg_slicer, framework_sinks, context_mutator, llm_triage"]
     SCAN --> CRAWLER["engine/crawler.py<br/>BFS spider and sitemaps"]
@@ -1192,6 +1215,12 @@ flowchart LR
     SCAN --> OOB["oob/ modules<br/>interactsh and pollers"]
     SCAN --> REPORTS["reports/ modules<br/>JSON, HTML, Markdown, SARIF, compliance, collaboration"]
     SCAN --> EVENTS["console events and JSONL"]
+    SCAN --> DB[("finding_db<br/>SQLite lifecycle + PoC records")]
+    SCAN --> POC["scan/poc.py<br/>fresh-marker PoC validation"]
+    POC --> BROWSER["browser pool<br/>oracle + check_token"]
+    SCAN --> BROWSER
+    SCAN --> BUDGET["budget ledger<br/>per-wire charges, leases, deadline"]
+    BUDGET --> CORE
 ```
 
 The parameter-audit batching path is shared by GET query parameters, URL-encoded form
@@ -1215,26 +1244,52 @@ flowchart TD
 ```text
 xoxss.py                  compatibility entry point for `python xoxss.py`
 xoxss/
-  scanner.py              scan coordinator and target orchestration
-  app.py                  CLI application layer (profiles, mode dispatch, entry point)
-  cli.py                  CLI parser construction
+  scanner.py              scan coordinator and target orchestrator (facade over scan/ mixins)
+  app.py                  CLI application layer (profiles, mode dispatch, entry point, findings inspector)
+  cli_parser.py           CLI parser construction
   py.typed                PEP 561 marker for inline type information
   core/
-    config.py             typed ScanConfig schema supporting all 102 options and presets
-    finding.py            Finding, Evidence, Confidence, and finding collection models
+    config.py             typed ScanConfig schema and presets
+    finding.py            Finding model, confidence grading, dedupe identity, ScanStats
+    finding_db.py         SQLite candidate DB: validation lifecycle + PoC records + history
+    budget.py             per-wire request ledger, browser leases, wall-clock deadline
+    evidence.py           evidence excerpts/curl, OOB context parsing, secret redaction
+    evidence_store.py     per-finding evidence bundles with SHA-256 manifest
+    diagnostics.py        per-run detector-failure ledger
+    markers.py            deterministic marker registry
+    state_machine.py      scan state machine underpinning resume
     compliance.py         CWE/CVSS v3.1 scoring and OWASP/PCI DSS/HIPAA mappings
-    scope.py              ScopeManager, URL normalization, out-of-scope/dead-zone filters
+    scope.py              Scope, URL normalization, out-of-scope/dead-zone filters
     cdp_hooks.py          CDP runtime taint tracking and prototype sink hooking
     execution_oracle.py   headless browser verification harness and PoC verification
+    cache.py              in-process TTL cache + optional Redis shared cache
+    protocols.py          structural protocols (HttpLike, BrowserLike, BrowserPoolLike)
+    fingerprint.py        deterministic target fingerprinting
     http.py               shared asynchronous HTTP transport (aiohttp + optional curl_cffi HTTP/2)
-    browser.py            Selenium and Playwright backends
+    browser.py            Selenium and Playwright backends, BrowserPool lifecycle
     state.py              crash-safe checkpoint/resume state and URL lifecycle
   scan/
     injection.py          InjectionPoint model, URL discovery, form/param extraction, WAF detection
     payloads.py           payload generation, context templates, and parameter binding
     parameters.py         harvest + batched reflection probe and controls
     reflection.py         reflection context and browser prequalification gate
-    fuzzer.py             path fuzzing, wordlists, parameter mining
+    differential.py       baselines, candidate prioritizer, CandidateScheduler (planner)
+    test_plan.py          context-aware minimal test selection per point
+    probe.py              per-point corpus/mutation/polyglot/header probe execution
+    browser_verify.py     execution-oracle/browser confirmation path
+    poc.py                PoC generation gating + fresh-marker validation + revalidation
+    reporting.py          report writing, PoC construction, strict report views
+    stored.py             stored-XSS submission/render tracing (incl. print/export views)
+    discovery.py          injection-point discovery from pages/APIs
+    header_probes.py      header/cookie/CRLF reflection probes
+    dom_inventory.py      static JS surface inventory (sources, sinks, sanitizers, gadgets)
+    dom_surface.py        dynamic DOM stages (postMessage, clipboard, clobbering, CSP gadgets, uploads, PP trigger)
+    safety.py             provable payload sanitization (no external fetch targets)
+    vectors.py            path/header payload rendering helpers
+    fuzzer.py             path fuzzing (SecLists-aware wordlists), parameter mining
+    fuzz_phase.py         post-crawl path/parameter fuzz phase
+    recon_ops.py          subdomain/passive/OpenAPI/fuzz/external recon orchestration
+    mass.py               mass-mode sweep engine + target gathering
   detection/
     tamper.py             tamper transforms (doubleencode, hexencode, htmlentities, etc.)
     context.py            context classification helpers
@@ -1257,6 +1312,10 @@ xoxss/
     csp.py                Content Security Policy evaluation and bypass analysis
     jsonp.py cors.py mxss.py dom_clobbering.py trusted_types.py websocket.py file_upload.py postmessage.py
     template_injection.py hpp.py cookie_xss.py web_components.py wasm_xss.py clipboard_xss.py
+    ai.py                 AI payload fallback (injected transport, cache, sanitized output)
+    per_char.py           per-character reflection probing
+    rate_limit.py         adaptive smart rate limiter
+    websocket.py          WebSocket handler analysis + active frame probes
   engine/
     crawler.py            BFS spider, sitemap walker and endpoint recorder
   crawler/
@@ -1268,38 +1327,50 @@ xoxss/
     openapi.py            Swagger/OpenAPI expansion
     access.py             401/403 request-shape bypass engine and verification
   oob/
-    base.py               OOB manager, marker correlation, generic parsing
+    base.py               OOB manager, marker correlation, generic parsing, registration expiry
     interactsh.py         native RSA/AES interactsh client
     poller.py             HTTP and file pollers
     dns_blind.py          DNS exfiltration/rebinding blind-XSS analysis
     smtp_blind.py         SMTP/email header-injection blind-XSS analysis
     websocket_oob.py      WebSocket sink analysis and OOB payload generation
+  auto/
+    engine.py plan.py probes.py chains.py   autonomous mode: probes + primitive chaining
   tools/
-    external.py           optional recon, parameter discovery and XSS tool adapters
+    external.py           optional recon, parameter discovery and XSS tool adapters (bounded subprocesses)
+  god_mode.py             --god/--yolo supreme preset expansion
+  replay.py               single-finding replay (one request + one browser check)
+  doctor.py               environment/capability diagnostics
   reports/
-    common.py             shared report helpers
+    common.py             shared report helpers (findings/leads/unverified iterators)
     html.py               standalone HTML report
     json.py               JSON report payload and writer
     markdown.py           Markdown report
     sarif.py              SARIF v2.1.0 export with CWE/CVSS/OWASP metadata
     compliance.py         OWASP Top 10 / PCI DSS / HIPAA control mapping
     collaboration.py      deduplicated triage bundle for team workflows
+    summary.py            console summary (confirmed counts, unverified/leads sections)
   data/
     lazyxss.txt           bundled LazyXss payload pack
+    path_wordlist.txt     bundled curated path-discovery wordlist (SecLists-style)
     LAZYXSS_NOTICE.md     payload provenance and licensing notice
   utils/
-    console.py            Console output, log formatting, colors, and progress spinners
+    console.py            Console output, log formatting, colors, audit hash-chain events
     helpers.py url.py urlpolicy.py ui.py
 tests/
   conftest.py             repo-root path setup for the unit suite
-  test_*.py               fast unit tests (helpers, encoders, context, reflection,
-                          findings, WAF, payload catalog, version)
+  test_*.py               unit suites (helpers, encoders, context, reflection, findings,
+                          WAF, payload catalog, planner, budgets, DOM stages, fuzzer)
   test_cli.py             CLI parsing surface
   test_app.py             CLI application layer (profiles, limits, validation, dispatch)
   test_http_engine.py     HTTP transport integration tests against a loopback server
   test_report_writers.py  JSON/Markdown/SARIF/HTML writers and escaping
+  test_leads.py           unverified-evidence routing, strict reporting, inspector
+  test_finding_db.py      candidate DB lifecycle, transitions, PoC records, persistence
+  test_poc.py             PoC gating, fresh-marker validation, revalidation
+  test_target_report.py   per-target report directory layout end-to-end
 benchmarks/
   cases.json              machine-readable benchmark corpus
+  ground_truth.json       expected outcomes per case (validated by the runner)
   fixture_server.py       local loopback HTTP/HTTPS test server
   test_dom_guards.py      DOM false positive guards and framework sink regression tests
   test_hybrid_pipeline.py 5-layer hybrid pipeline verification suite
@@ -1309,13 +1380,24 @@ benchmarks/
 Design notes:
 
 - Optional imports are guarded. A missing `cryptography`, Playwright, Selenium or recon
-  dependency degrades the relevant feature instead of preventing startup.
+  dependency degrades the relevant feature instead of preventing startup — and, when
+  you explicitly requested the affected capability (`--mxss`, `--ai`, `--hybrid`, …),
+  the degradation is warned about instead of silently no-op'ing.
 - Findings are deduplicated by family, URL, parameter, method and optional subkey —
   payload variants collapse onto one injection point; multiple findings per URL remain.
+  Every accepted candidate (finding or lead) is recorded in the SQLite candidate DB
+  with a validation lifecycle; stronger evidence upgrades the same row.
 - Execution markers are quote-free where possible so the same marker survives HTML,
   attribute and JavaScript contexts.
 - The browser suppresses dialogs by design so a scan cannot stall on `alert()`. This
   slightly changes page behaviour and is intentional.
+- Normal output is strict: only browser/OOB-confirmed findings appear as findings;
+  everything unconfirmed is labelled unverified evidence or a lead, never silently
+  promoted. PoCs are generated only for confirmed findings and URL PoCs must pass
+  fresh-marker re-execution before they are marked `verified`.
+- All artifacts for one target live in one directory
+  (`<state-dir>/target_report/<target>/`: reports, checkpoint, evidence, screenshots,
+  finding DB), created up front; `--no-target-report` restores the flat layout.
 
 ## Using as a library
 
@@ -1488,15 +1570,23 @@ pip install -e ".[playwright]" && playwright install chromium   # optional
 
 # Code quality & verification
 python -m compileall -q xoxss xoxss.py benchmarks
-ruff check xoxss benchmarks
+ruff check xoxss benchmarks tests
 pyright
 
 # Run verification suites & benchmarks
+python -m pytest -q                               # full unit/integration suite (loopback fixtures only)
+python -m coverage run -m pytest -q && python -m coverage report   # gate: fail_under in pyproject.toml
 python benchmarks/test_dom_guards.py        # DOM false positive guards & framework sink suppression
 python benchmarks/test_hybrid_pipeline.py   # Hybrid pipeline (CDP, DFG, Mutator, Oracle, LLM)
 python benchmarks/run_benchmark.py --quick  # HTTP-only benchmark cases (fast)
 python benchmarks/run_benchmark.py          # Full suite with Playwright browser verification
+python -m xoxss --list-findings             # inspect the candidate DB (lifecycle + PoC state)
 ```
+
+Scan artifacts land in per-target directories
+(`<state-dir>/target_report/<target-slug>/`: reports, `state/` checkpoint,
+`temp/findings.db`, `evidence/`, `screenshots/`); pass `--no-target-report`
+to restore the flat `<state-dir>/` + `<report-dir>/` layout in tests/tools.
 
 The benchmark corpus in `benchmarks/` covers reflection scoring, context classification,
 sanitizer bypasses, DOM source-to-sink taint tracking, and false-positive suppression

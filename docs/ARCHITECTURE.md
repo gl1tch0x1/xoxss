@@ -8,17 +8,20 @@ aborting the run, and every failure is attributed to the run that produced it.
 
 ```mermaid
 flowchart TB
-    CLI["xoxss.app<br/>argument parsing, mode dispatch"]
-    SCAN["xoxss.scanner<br/>XSSScanner orchestration"]
+    CLI["xoxss.app<br/>argument parsing, mode dispatch, findings inspector"]
+    SCAN["xoxss.scanner<br/>XSSScanner orchestration (facade over scan/ mixins)"]
     HTTP["xoxss.core.http<br/>HttpEngine (aiohttp / curl_cffi)"]
     CACHE["xoxss.core.cache<br/>memory or Redis response cache"]
     CRAWL["xoxss.engine.crawler<br/>crawl + surface discovery"]
     RECON["xoxss.recon.*<br/>subdomains, passive, OpenAPI, JS intel"]
     ANALYSIS["xoxss.analysis.*<br/>context, taint, CSP, DOM sinks"]
-    SCANMOD["xoxss.scan.*<br/>parameters, injection, payloads"]
+    SCANMOD["xoxss.scan.*<br/>parameters, injection, payloads, probe, poc, reporting"]
     BROWSER["xoxss.core.browser<br/>Selenium / Playwright verification"]
     DIAG["xoxss.core.diagnostics<br/>per-run failure ledger"]
-    REPORT["xoxss.reports.*<br/>JSON, HTML, Markdown, SARIF"]
+    BUDGET["xoxss.core.budget<br/>per-wire ledger, browser leases, deadline"]
+    DB[("xoxss.core.finding_db<br/>SQLite candidate lifecycle + PoC records")]
+    POC["xoxss.scan.poc<br/>fresh-marker PoC re-execution"]
+    REPORT["xoxss.reports.*<br/>JSON, HTML, Markdown, SARIF (confirmed-only)"]
 
     CLI --> SCAN
     SCAN --> HTTP
@@ -29,6 +32,10 @@ flowchart TB
     SCAN --> BROWSER
     SCAN --> DIAG
     SCAN --> REPORT
+    SCAN --> BUDGET
+    SCAN --> DB
+    SCAN --> POC
+    POC --> BROWSER
     HTTP --> CACHE
     ANALYSIS --> DIAG
     REPORT --> DIAG
@@ -55,8 +62,45 @@ sequenceDiagram
     S->>H: parameter probes / payload delivery
     S->>D: context classification, taint flows
     S->>S: confirm evidence, deduplicate findings
-    S->>R: write JSON / HTML / Markdown / SARIF
+    S->>S: record candidates in finding DB (lifecycle + history)
+    S->>S: revalidate due candidates (bounded attempts/backoff)
+    S->>S: validate URL PoCs with fresh-marker browser re-execution
+    S->>R: write JSON / HTML / Markdown / SARIF (confirmed only; unverified + leads separate)
     S-->>U: summary, exit code
+```
+
+## Candidate lifecycle, PoCs, and storage layout
+
+Every accepted candidate — confirmed findings and low-confidence leads — is
+recorded in a local SQLite database (`xoxss.core.finding_db`, WAL mode) with a
+guarded lifecycle:
+
+```text
+detected → pending_validation → validating → confirmed
+                    ├→ inconclusive   (timeout / browser unavailable / auth: never rejected)
+                    ├→ rejected       (positive non-execution evidence, or superseded)
+                    └→ expired        (30-day retention sweep)
+```
+
+PoCs are generated only for confirmed findings (`poc_type`:
+`url` | `instructions` | `request_template`). URL PoCs start
+`validation_pending` and become `verified` only after independent
+re-execution with a fresh marker; a failed reproduction marks the PoC
+`failed` without invalidating the finding. Normal reports contain confirmed
+findings only — medium/high evidence and low leads surface in separate
+labelled channels (`unverified_evidence`, `leads`).
+
+All artifacts for one target live in a single directory created at scan
+start (`<state-dir>/target_report/<target-slug>/`, `--no-target-report`
+restores the flat layout):
+
+```text
+<target-dir>/
+  xoxss-<host>-<tag>-<stamp>.<ext>   reports (+ *-latest.* copies)
+  state/<host>-<digest>.json         checkpoint / resume
+  temp/findings.db                   candidate lifecycle + PoC records
+  evidence/<finding-id>/…            per-finding bundles (SHA-256 manifest)
+  screenshots/<token>.png            browser proof
 ```
 
 ## Failure isolation
@@ -102,3 +146,6 @@ flowchart LR
 | Browser workers | 8 concurrent workers |
 | Detector failure details | 200 rows, 4 KiB traceback each |
 | Fuzz/passive URL persistence | 5 000 entries per state file |
+| Candidate revalidation | ≤3 attempts, exponential backoff, `--revalidate-limit` per scan |
+| PoC validation | 1 fresh-marker browser lease per confirmed URL PoC |
+| Finding DB | SQLite WAL under the per-target `temp/` directory; 30-day candidate retention |
