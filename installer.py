@@ -43,6 +43,9 @@ OPTIONAL_EXTRAS = [
     ("playwright", "playwright", "Playwright browser-verification backend"),
     ("http2", "curl_cffi", "HTTP/2 transport with browser TLS impersonation"),
     ("ast", "tree_sitter", "tree-sitter CST analysis for DOM XSS detection"),
+    ("fast", "orjson", "fast JSON/XML/HTML backends and REST validation (orjson, lxml, selectolax, pydantic)"),
+    ("mcp", "mcp", "MCP server over stdio (xoxss mcp)"),
+    ("redis", "redis", "shared Redis response cache"),
     ("dev", "pytest", "test and type-check tooling for development"),
 ]
 
