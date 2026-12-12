@@ -20,7 +20,7 @@ import importlib.util
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
-HTTPX_AVAILABLE = importlib.util.find_spec("httpx") is not None
+from xoxss.compat import HTTPX_AVAILABLE
 
 #: Headers that must never cross an origin boundary.
 CREDENTIAL_HEADERS = frozenset(

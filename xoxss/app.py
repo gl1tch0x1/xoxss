@@ -81,6 +81,10 @@ def _parse_args(
     god_mode_requested = "--god" in explicit_flags or "--yolo" in explicit_flags
     if args.ai_only:
         args.ai = True
+    # An explicit WSDL document implies SOAP probing even if --soap was
+    # omitted (the operator already pointed at a SOAP service description).
+    if getattr(args, "wsdl", ""):
+        args.soap = True
     return args, explicit_flags, god_mode_requested
 
 
@@ -191,6 +195,32 @@ def _apply_ingestion(args: argparse.Namespace, console: Console) -> Optional[int
     args.target = targets
     if params:
         args.ingested_params = sorted(params)
+
+    # A local WSDL also seeds the exact service endpoints and operation /
+    # part names, so `xoxss --wsdl service.wsdl` can start without a
+    # positional target.  Remote WSDL URLs are fetched by the scanner
+    # (scope-aware) at probe time.
+    wsdl_source = str(getattr(args, "wsdl", "") or "")
+    if wsdl_source and not wsdl_source.startswith(("http://", "https://")):
+        from xoxss.ingestion.wsdl import load_wsdl_file
+
+        try:
+            operations = load_wsdl_file(wsdl_source)
+        except Exception as exc:
+            console.error(f"Ingestion failed for --wsdl {wsdl_source}: {exc}")
+            return 2
+        for operation in operations:
+            if operation.endpoint and operation.endpoint not in targets:
+                targets.append(operation.endpoint)
+            params.update(operation.input_parts)
+            params.add(operation.name)
+        console.info(
+            f"Ingested WSDL {wsdl_source}: {len(operations)} operation(s)",
+            important=True,
+        )
+        args.target = targets
+        if params:
+            args.ingested_params = sorted(params)
     return None
 
 

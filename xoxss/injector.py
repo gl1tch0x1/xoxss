@@ -11,11 +11,11 @@ size before parsing.
 from __future__ import annotations
 
 import copy
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, Optional, Tuple
 
+from xoxss.compat import MAX_XML_BYTES, xml_fromstring, xml_tostring
+
 FUZZ_MARKER = "FUZZ"
-MAX_XML_BYTES = 1_000_000
 MAX_MULTIPART_BYTES = 10_000_000
 
 
@@ -104,7 +104,7 @@ def build_soap_envelope(
         raise ValueError("SOAP template exceeds size cap")
     if "<!ENTITY" in template_xml or "<!DOCTYPE" in template_xml:
         raise ValueError("SOAP template with DOCTYPE/ENTITY declarations is rejected")
-    root = ET.fromstring(template_xml)
+    root = xml_fromstring(template_xml)
     target = None
     if element:
         wanted = element.lower()
@@ -120,7 +120,7 @@ def build_soap_envelope(
     if target is None:
         target = root
     target.text = payload
-    return ET.tostring(root, encoding="unicode")
+    return xml_tostring(root)
 
 
 def _xml_escape(value: str) -> str:

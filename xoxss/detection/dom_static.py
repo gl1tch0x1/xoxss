@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence, Tuple
 from urllib.parse import urljoin
 
+from xoxss.compat import SELECTOLAX_AVAILABLE, html_scripts
 from xoxss.scan.injection import FormField, default_field_value
 
 try:  # required for HTML parsing; callers degrade when unavailable
@@ -30,6 +31,9 @@ try:  # required for HTML parsing; callers degrade when unavailable
 except Exception:  # pragma: no cover - dependency-free installations
     BeautifulSoup = None  # type: ignore
     HAS_BS4 = False
+
+#: Any parser capable of the script/link harvesting in this module.
+HAS_HTML_PARSER = HAS_BS4 or SELECTOLAX_AVAILABLE
 
 
 DOM_SOURCES = [
@@ -100,6 +104,18 @@ def _soup(html_text: str) -> Any:
 
 
 def extract_scripts(base_url: str, html_text: str) -> List[DomScript]:
+    # selectolax fast path: pull src/content without building a full soup.
+    fast = html_scripts(html_text)
+    if fast is not None:
+        return [
+            DomScript(
+                url=urljoin(base_url, item["src"]) if item["src"] else base_url,
+                content="" if item["src"] else item.get("content", ""),
+                inline=not item["src"],
+            )
+            for item in fast
+            if item.get("src") or item.get("content")
+        ]
     if not HAS_BS4:
         return []
     soup = _soup(html_text)
@@ -203,6 +219,7 @@ __all__ = [
     "DOM_SINKS",
     "DOM_SOURCES",
     "HAS_BS4",
+    "HAS_HTML_PARSER",
     "DomScript",
     "extract_scripts",
     "has_dom_sink",

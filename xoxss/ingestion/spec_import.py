@@ -8,9 +8,9 @@ HAR/raw-request ingestion.
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, Iterable, List, Set
 
+from xoxss.compat import json_dumps
 from xoxss.ingestion.har import _load_json_capped
 
 
@@ -77,7 +77,7 @@ def parse_openapi_spec(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
                     schema = media.get("schema") or {}
                     keys = sorted(_schema_property_names(schema))
                     if keys:
-                        body = json.dumps({key: "" for key in keys})
+                        body = json_dumps({key: "" for key in keys})
                     break
             entries.append(_entry(method, url, body))
     return entries
@@ -134,7 +134,7 @@ def _postman_body(request: Dict[str, Any]) -> str:
         )
     if mode == "graphql":
         graphql = body.get("graphql") or {}
-        return json.dumps(
+        return json_dumps(
             {
                 "query": str(graphql.get("query") or ""),
                 "variables": str(graphql.get("variables") or ""),

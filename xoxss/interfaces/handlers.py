@@ -57,20 +57,25 @@ async def scan_url(
             report_dir=str(Path(tmp) / "reports"),
         )
         scanner = XSSScanner(config.target, config, console)
-        findings = await scanner.run()
-        return {
-            "url": url,
-            "findings": [spec_finding(f) for f in scanner.report_findings],
-            "unverified_evidence": [spec_finding(f) for f in scanner.report_unverified],
-            "collected": len(findings),
-            "leads": len(scanner.leads),
-            "stats": {
-                "requests": scanner.stats.requests,
-                "payloads": scanner.stats.payloads,
-                "browser_checks": scanner.stats.browser_checks,
-                "errors": scanner.stats.errors,
-            },
-        }
+        try:
+            findings = await scanner.run()
+            return {
+                "url": url,
+                "findings": [spec_finding(f) for f in scanner.report_findings],
+                "unverified_evidence": [spec_finding(f) for f in scanner.report_unverified],
+                "collected": len(findings),
+                "leads": len(scanner.leads),
+                "stats": {
+                    "requests": scanner.stats.requests,
+                    "payloads": scanner.stats.payloads,
+                    "browser_checks": scanner.stats.browser_checks,
+                    "errors": scanner.stats.errors,
+                },
+            }
+        finally:
+            db = getattr(scanner, "finding_db", None)
+            if db is not None:
+                db.close()
 
 
 async def inspect_filter_profile(

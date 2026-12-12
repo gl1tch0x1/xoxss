@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
-import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Set, Tuple
 from urllib.parse import parse_qsl, urlsplit
+
+from xoxss.compat import json_loads
 
 MAX_INGESTION_BYTES = 100_000_000
 
@@ -15,7 +16,7 @@ def _load_json_capped(path: Any, max_bytes: int = MAX_INGESTION_BYTES) -> Any:
     file_path = Path(path)
     if file_path.stat().st_size > max_bytes:
         raise ValueError(f"ingestion file exceeds {max_bytes} byte cap: {file_path}")
-    return json.loads(file_path.read_text(encoding="utf-8-sig", errors="replace"))
+    return json_loads(file_path.read_text(encoding="utf-8-sig", errors="replace"))
 
 
 def parse_har_entries(path: Any, max_bytes: int = MAX_INGESTION_BYTES) -> Iterator[Dict[str, Any]]:
@@ -75,7 +76,7 @@ def params_from_entry(entry: Dict[str, Any]) -> Set[str]:
         stripped = body.lstrip()
         if stripped[:1] in ("{", "["):
             try:
-                params |= _json_keys(json.loads(body))
+                params |= _json_keys(json_loads(body))
             except Exception:
                 pass
         elif "=" in body:

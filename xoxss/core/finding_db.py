@@ -187,14 +187,29 @@ class FindingDB:
         else:
             # Per-call connections would each see a fresh empty database;
             # hold one connection for the store's lifetime instead.
-            self._mem_conn = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
-            self._mem_conn.row_factory = sqlite3.Row
-            self._mem_conn.execute("PRAGMA busy_timeout=30000")
-            self._mem_conn.execute("PRAGMA foreign_keys=ON")
+            self._mem_conn = self._new_memory_connection()
         self._init_schema()
+
+    def _new_memory_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if version < SCHEMA_VERSION:
+            conn.executescript(_SCHEMA)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            conn.commit()
+        return conn
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        if self.path == ":memory:" and self._mem_conn is None:
+            # Closed earlier via close(): recreate so reuse stays safe
+            # (a closed in-memory store restarts empty by definition).
+            with self._lock:
+                if self._mem_conn is None:
+                    self._mem_conn = self._new_memory_connection()
         if self._mem_conn is not None:
             try:
                 yield self._mem_conn
@@ -223,6 +238,27 @@ class FindingDB:
             if version < SCHEMA_VERSION:
                 conn.executescript(_SCHEMA)
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        """Close the long-lived in-memory connection, if any.
+
+        File-backed stores open per-call connections and need no teardown;
+        this only releases the connection held for ``path=":memory:"``.
+        Safe to call more than once.
+        """
+        with self._lock:
+            conn, self._mem_conn = self._mem_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # pragma: no cover - interpreter shutdown
+                pass
+
+    def __del__(self) -> None:  # pragma: no cover - GC safety net
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # -- findings -------------------------------------------------------------
 

@@ -4,10 +4,10 @@ Capability contract (verified in-environment):
 - `tree_sitter` + `tree_sitter_javascript` are installed → real CST walk.
   When absent, a deterministic regex fallback runs instead (never a guess:
   `JSAnalysis.parser_used` records which path produced the result).
-- `selectolax`/`lxml` are absent; placement classification therefore uses
-  a raw-text scanner (quote/comment/script/tag context from the byte
-  stream), which is the only approach that preserves attribute quote
-  style — DOM parsers normalize quotes away.
+- Placement classification deliberately uses a raw-text scanner
+  (quote/comment/script/tag context from the byte stream) even when
+  `selectolax`/`lxml` are installed: DOM parsers normalize attribute quote
+  style away, which is exactly the detail context detection needs.
 - CSTI delegates to the existing `TemplateInjectionDetector` when
   importable, with a regex expression finder as fallback.
 """
@@ -45,7 +45,7 @@ _REGEX_SINKS: List[tuple] = [
 _URI_ATTRS = {"href", "src", "action", "formaction", "xlink:href", "data"}
 
 
-@dataclass(slots=True)
+@dataclass
 class Placement:
     kind: str = "absent"  # text|comment|script|style|attr_double|attr_single|attr_unquoted|uri_attribute|tag_name|template|absent
     tag: str = ""
@@ -54,7 +54,7 @@ class Placement:
     snippet: str = ""
 
 
-@dataclass(slots=True)
+@dataclass
 class SinkHit:
     kind: str
     callee: str = ""
@@ -62,7 +62,7 @@ class SinkHit:
     line: int = 0
 
 
-@dataclass(slots=True)
+@dataclass
 class JSAnalysis:
     sinks: List[SinkHit] = field(default_factory=list)
     string_literals: List[str] = field(default_factory=list)

@@ -56,6 +56,11 @@ def doctor_modules(report: DoctorReport) -> None:
         ("playwright", False, "--browser playwright"),
         ("selenium", False, "default browser backend"),
         ("uvloop", False, "faster event loop (non-Windows)"),
+        ("orjson", False, "faster JSON (extra: fast)"),
+        ("lxml", False, "hardened XML parsing (extra: fast)"),
+        ("selectolax", False, "fast HTML parsing (extra: fast)"),
+        ("pydantic", False, "REST request validation (extra: fast)"),
+        ("httpx", False, "optional adapter backend, not the default transport"),
     ):
         try:
             __import__(module)

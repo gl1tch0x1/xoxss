@@ -301,7 +301,7 @@ class CrawlerMixin:
         # Imported from the owning modules directly (the scanner re-exports
         # several of these names, but depending on that namespace broke when
         # F401 cleanup dropped the scanner's own unused imports).
-        from xoxss.detection.dom_static import HAS_BS4, _soup, extract_scripts
+        from xoxss.detection.dom_static import HAS_HTML_PARSER, extract_scripts
         from xoxss.recon.jsintel import extract_attr_urls, extract_html_parameters
         from xoxss.scan.injection import check_vulnerable_libs, extract_endpoints_from_text
 
@@ -324,9 +324,8 @@ class CrawlerMixin:
         if location and response.status in (301, 302, 303, 307, 308):
             links.append(urljoin(url, location))
         is_html = "html" in content_type or text.lstrip().startswith("<")
-        if is_html and HAS_BS4:
-            soup = _soup(text)
-            links.extend(self._links_from_soup(soup, url))
+        if is_html and HAS_HTML_PARSER:
+            links.extend(self._links_from_html(text, url))
             if _has_recon and extract_attr_urls is not None:
                 links.extend(extract_attr_urls(text, url))
             if _has_recon and extract_html_parameters is not None:
@@ -371,6 +370,30 @@ class CrawlerMixin:
         for link in links:
             self._record_endpoint(link, "crawl")
         self.console.debug(f"Crawled {truncate(url, 120)} (depth {depth})")
+        return links
+
+    def _links_from_html(self, html_text: str, page_url: str) -> List[str]:
+        """Extract navigable URLs, preferring the selectolax fast path."""
+        from xoxss.compat import html_links
+
+        records = html_links(html_text)
+        if records is None:
+            from xoxss.detection.dom_static import HAS_BS4, _soup
+
+            if not HAS_BS4:
+                return []
+            return self._links_from_soup(_soup(html_text), page_url)
+        links: List[str] = []
+        for record in records:
+            value = str(record.get("value") or "")
+            if not value:
+                continue
+            if record.get("tag") == "meta":
+                match = re.search(r"url\s*=\s*['\"]?([^'\"\s;]+)", value, re.I)
+                if match:
+                    links.append(urljoin(page_url, match.group(1)))
+                continue
+            links.append(urljoin(page_url, value))
         return links
 
     def _links_from_soup(self, soup: Any, page_url: str) -> List[str]:

@@ -314,7 +314,10 @@ def test_csti_template_lead(server, tmp_path: Path) -> None:
 def test_graphql_structured_delivery(server, tmp_path: Path) -> None:
     _srv, base = server
     scanner = _scanner(tmp_path, base + "/graphql", graphql_xss=True)
-    asyncio.run(scanner._run_graphql_xss(base + "/graphql"))
+    try:
+        asyncio.run(scanner._run_graphql_xss(base + "/graphql"))
+    finally:
+        asyncio.run(scanner.http.close())
     collected = [*scanner.findings, *scanner.leads]
     assert any(f.kind.startswith("GraphQL") for f in collected)
 
@@ -322,7 +325,10 @@ def test_graphql_structured_delivery(server, tmp_path: Path) -> None:
 def test_soap_structured_probe(server, tmp_path: Path) -> None:
     _srv, base = server
     scanner = _scanner(tmp_path, base + "/service.asmx", soap=True)
-    asyncio.run(scanner._run_soap_probe(base + "/service.asmx"))
+    try:
+        asyncio.run(scanner._run_soap_probe(base + "/service.asmx"))
+    finally:
+        asyncio.run(scanner.http.close())
     collected = [*scanner.findings, *scanner.leads]
     assert any(f.kind.startswith("SOAP") for f in collected)
 

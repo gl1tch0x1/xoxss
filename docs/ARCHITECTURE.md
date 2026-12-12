@@ -136,6 +136,42 @@ flowchart LR
     REDIS -- miss --> NET["network request"] --> BOTH["store local + shared"] --> DONE["return"]
 ```
 
+## Optional backends
+
+`xoxss/compat.py` detects and uses acceleration libraries without making
+them requirements. Every path has a fallback and the capability flags are
+reported by `--doctor`.
+
+| Package | Used for | Fallback |
+| --- | --- | --- |
+| `orjson` | HAR/OpenAPI/Postman decoding, REST responses | stdlib `json` |
+| `lxml` | SOAP/WSDL XML parsing (entities/DTD disabled, no network) | `xml.etree` |
+| `selectolax` | crawler `<script>`/link harvesting | BeautifulSoup |
+| `pydantic` | `POST /scan` body validation | hand-written validator |
+| `httpx` | optional adapter backend only; **not** the scanner transport | `aiohttp` `HttpEngine` |
+
+The `HttpEngine` stays authoritative because scope checks, per-wire budget
+charging, credential pinning, retries and response caps live there; swapping
+the transport wholesale would bypass that contract.
+
+## Structured protocol probes
+
+- **SOAP** — `--soap` first tries an explicit `--wsdl FILE|URL`, then
+  `<endpoint>?wsdl` (in scope), and finally the generic envelope probe.
+  WSDL 1.1 Soap/Soap12 bindings are parsed; plain HTTP GET/POST binding
+  ports are ignored. Declared service addresses are scope-filtered before
+  delivery. WSDL has no read/write marker, so every declared operation is
+  probed — run it only against authorized targets where state changes are
+  acceptable.
+- **GraphQL** — only the read-only introspection query and generated
+  `query` operations are sent. `mutation` vectors are deliberately never
+  delivered automatically because they can change server state; replay
+  them by hand from the finding evidence.
+- **REST jobs** — `xoxss server` runs scans in in-process daemon threads
+  (no external queue), which matches the single-operator threat model.
+  Concurrency is capped (`MAX_CONCURRENT_SCANS`) and terminal jobs are
+  retained only up to `MAX_TRACKED_JOBS`.
+
 ## Resource bounds
 
 | Resource | Bound |
@@ -149,3 +185,4 @@ flowchart LR
 | Candidate revalidation | ≤3 attempts, exponential backoff, `--revalidate-limit` per scan |
 | PoC validation | 1 fresh-marker browser lease per confirmed URL PoC |
 | Finding DB | SQLite WAL under the per-target `temp/` directory; 30-day candidate retention |
+| REST scan jobs | 2 concurrent; 200 retained terminal jobs |

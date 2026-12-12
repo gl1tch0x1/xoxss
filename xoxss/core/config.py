@@ -148,6 +148,7 @@ class ScanConfig:
     ingested_params: Optional[List[str]] = None
     sxss_trigger_urls: Optional[List[str]] = None
     soap: bool = False
+    wsdl: str = ""
     plugins: Optional[List[str]] = None
     sarif: bool = False
     findings_jsonl: str = ""

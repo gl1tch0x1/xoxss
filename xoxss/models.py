@@ -85,7 +85,7 @@ REQUIRED_BREAKOUT: Dict[str, tuple] = {
 }
 
 
-@dataclass(slots=True)
+@dataclass
 class FilterProfile:
     """Per-parameter character-survival profile for one injection point."""
 

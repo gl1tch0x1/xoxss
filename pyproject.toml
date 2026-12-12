@@ -41,6 +41,14 @@ mcp = ["mcp>=1.2"]
 http2 = ["curl_cffi>=0.7"]
 ast = ["tree-sitter>=0.23", "tree-sitter-javascript>=0.23"]
 redis = ["redis>=5.0"]
+# Optional acceleration/validation backends.  Every one is capability-gated
+# in xoxss.compat with a stdlib fallback, so the scanner runs without them.
+fast = [
+    "orjson>=3.10",
+    "lxml>=5.2",
+    "selectolax>=0.3.21",
+    "pydantic>=2.7",
+]
 docs = ["mkdocs-material>=9.5", "mkdocstrings[python]>=0.25"]
 dev = [
     "pyright>=1.1.350",

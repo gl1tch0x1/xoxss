@@ -113,7 +113,7 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   - **Framework-Specific Sink Exploitation (`analysis/framework_sinks.py`):** Detects React, Vue, Angular, jQuery, and other frameworks to generate framework-specific XSS bypass payloads (React `dangerouslySetInnerHTML`, Vue `v-html`, Angular `bypassSecurityTrustHtml`, jQuery `html`/`append`).
   - **SPA-Aware Crawling (`crawler/spa.py`):** Detects router types (History API, hash router, custom router) and frameworks (React, Vue, Angular, Next.js, Remix, Solid, Astro) to discover hash routes and API endpoints for SPAs.
   - **CSP Bypass Automation (`analysis/csp_bypass.py`):** Parses CSP headers, detects weaknesses, and tests 10+ bypass techniques (data URI, JSON gadgets, Angular CDN, nonce prediction, iframe sandbox, meta CSP differences).
-  - **GraphQL XSS Testing (`analysis/graphql_xss.py`):** Detects GraphQL endpoints, performs schema introspection, and generates XSS payloads for queries, mutations, subscriptions, inline fragments, and subscription-based XSS.
+  - **GraphQL XSS Testing (`analysis/graphql_xss.py`):** Detects GraphQL endpoints, performs schema introspection, and sends XSS payloads in read-only `query` operations (plus inline fragments and query-side subscription fields). `mutation` vectors can change server state, so they are never delivered automatically — replay them by hand from the evidence.
   - **Enhanced Sink Tracking (`analysis/enhanced_sinks.py`):** Tracks 20+ additional sinks including postMessage, Web Speech API, Web Audio API, WebGL, CSS expression, variable injection, Worker importScripts, iframe sandbox/srcdoc bypasses, SVG filters, SMIL animations, MathML contexts.
   - **Storage XSS Discovery (`analysis/storage_xss.py`):** Inspects localStorage, sessionStorage, IndexedDB, WebSQL, cookies, and Service Worker cache storage for persistent vs transient XSS vectors.
   - **Service Worker XSS Detection (`analysis/service_worker.py`):** Detects XSS in install/activate/fetch/message handlers, cache poisoning vectors, and importScripts XSS in Service Workers.
@@ -392,6 +392,7 @@ parameter — no cookies or session data.
 | `cryptography` | Optional | Native `--interactsh` decryption. |
 | `curl_cffi` | Optional | `--http2` multiplexing and `--impersonate` TLS fingerprints (`pip install "xoxss[http2]"`). |
 | `tree-sitter` + `tree-sitter-javascript` | Optional | Scope-aware CST taint backend (`pip install "xoxss[ast]"`); the regex analyzer remains the fallback. |
+| `orjson`, `lxml`, `selectolax`, `pydantic` | Optional | Fast JSON/XML/HTML paths and REST request validation (`pip install "xoxss[fast]"`); each has a stdlib/BeautifulSoup fallback. |
 | `uvloop` | Optional | Faster event loop on non-Windows platforms. |
 | External binaries | Optional | `subfinder`, `gau`, `waybackurls`, `katana`, `httpx`, `arjun`, `x8`, `dalfox`, `nuclei`, `kxss`, `wfuzz`; missing tools contribute nothing. |
 
@@ -456,8 +457,8 @@ pip install .
 # add browser verification (Selenium + webdriver-manager)
 pip install ".[browser]"
 
-# install with all optional extras (browser, interactsh, playwright, http2, ast, dev)
-pip install ".[browser,playwright,interactsh,http2,ast,dev]"
+# install with all optional extras (browser, interactsh, playwright, http2, ast, fast, dev)
+pip install ".[browser,playwright,interactsh,http2,ast,fast,dev]"
 playwright install chromium
 ```
 
@@ -470,7 +471,7 @@ The updater (`updater.py`) automatically synchronizes your clone with origin and
 python updater.py
 
 # update non-interactively with optional extras refreshed
-python updater.py -y --extras interactsh,playwright,http2,ast
+python updater.py -y --extras interactsh,playwright,http2,ast,fast
 
 # report whether an update is available without changing anything
 python updater.py --check
@@ -596,6 +597,9 @@ standard input. For example: `httpx -silent -l hosts.txt | python -m xoxss --mas
 | `--subdomains` / `--no-subdomains` / `--subdomain-brute N` | Passive subdomain enumeration / also resolve the first N brute-force candidates. |
 | `--passive-urls` / `--no-passive-urls` | Mine Wayback, Common Crawl, urlscan and OTX for historic URLs. |
 | `--openapi` / `--no-openapi` | Discover OpenAPI/Swagger documents and expand their operations. |
+| `--har FILE` / `--request FILE` | Seed targets and parameter names from a HAR capture or a raw HTTP request. |
+| `--openapi-file PATH` / `--postman PATH` | Seed targets and parameters from an OpenAPI/Swagger document or Postman collection (`--openapi` stays the discovery toggle). |
+| `--wsdl FILE\|URL` | Parse a WSDL 1.1 document to seed service endpoints and operation/part names; implies `--soap`. |
 | `--fuzz-paths` | Run the internal soft-404-aware path fuzzer. |
 | `--fuzz-extensions EXT ...` | Extensions appended during path fuzzing (e.g. `--fuzz-extensions .php .bak`). |
 | `--fuzz-recursive` | Recurse into directory-like hits, bounded by `--crawl-depth`; probes are de-duplicated. |
@@ -648,6 +652,8 @@ standard input. For example: `httpx -silent -l hosts.txt | python -m xoxss --mas
 | `--dom-clobbering` | DOM clobbering analysis. |
 | `--trusted-types` | Trusted Types CSP analysis. |
 | `--graphql` | GraphQL endpoint detection and introspection exposure. |
+| `--graphql-xss` | Deliver read-only GraphQL `query` vectors built from introspection; `mutation` vectors are never sent automatically. |
+| `--soap` | Probe SOAP endpoints with WSDL-enumerated operations (or a generic envelope fallback). WSDL operations may change state; use an authorized target. |
 | `--websocket` | WebSocket sink analysis (`onmessage`/`eval` flows). |
 | `--ws-active` | Actively inject marker frames into WebSocket endpoints discovered in page JavaScript (requires `--websocket`). Frame reflections are reported conservatively; they still require handler verification. |
 | `--enhanced-sinks` | Track additional sinks: `postMessage`, Web Speech, WebGL, SVG and worker paths. |

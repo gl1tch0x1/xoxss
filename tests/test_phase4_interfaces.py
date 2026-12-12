@@ -113,6 +113,31 @@ def test_rest_api_auth_and_scan_job(loopback: str) -> None:
             urllib.request.urlopen(base + "/findings", timeout=5)
         assert excinfo.value.code == 401
 
+        auth = {"Authorization": "Bearer test-token-123"}
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                urllib.request.Request(base + "/findings?limit=abc", headers=auth), timeout=5
+            )
+        assert excinfo.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    base + "/findings?state_dir=/definitely/not/a/dir/xoxss-test", headers=auth
+                ),
+                timeout=5,
+            )
+        assert excinfo.value.code == 400
+
+        req = urllib.request.Request(
+            base + "/scan",
+            data=json.dumps({"url": "ftp://target.test/x"}).encode(),
+            headers={"Authorization": "Bearer test-token-123", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(req, timeout=10)
+        assert excinfo.value.code == 400
+
         req = urllib.request.Request(
             base + "/scan",
             data=json.dumps({"url": loopback + "/search?q=hello"}).encode(),

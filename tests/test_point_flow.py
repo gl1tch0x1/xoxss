@@ -104,7 +104,13 @@ class _Engine:
         )
 
     def run(self) -> List[Any]:
-        asyncio.run(self.scanner.test_point(self.point))
+        async def _run_and_close() -> None:
+            try:
+                await self.scanner.test_point(self.point)
+            finally:
+                await self.scanner.http.close()
+
+        asyncio.run(_run_and_close())
         return self.scanner.findings
 
     @property

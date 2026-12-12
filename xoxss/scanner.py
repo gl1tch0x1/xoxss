@@ -33,7 +33,7 @@ import sys
 import time
 import traceback
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
@@ -766,6 +766,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.detected_frameworks: Set[str] = set()
         self.file_upload_findings: List[Dict] = []
         self.graphql_endpoints: List[Dict] = []
+        # WSDL operation enumeration is parsed once per endpoint/WSDL source.
+        self._wsdl_cache: Dict[str, List[Any]] = {}
 
         # Hybrid detection pipeline
         self.hybrid_enabled: bool = bool(getattr(args, "hybrid", False))
@@ -1142,6 +1144,22 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 f"(import failed: {mod.get('_HYBRID_IMPORT_ERROR', 'unknown error')})"
             )
 
+    async def _close_runtime_resources(self) -> None:
+        # Discovery and scanning can fail or be cancelled before the
+        # success-only teardown in run(). Always release network/browser
+        # resources so this scanner can be reused in the same process.
+        if self.pool is not None:
+            with suppress(Exception):
+                await self.pool.stop()
+            self.pool = None
+            if self.oracle is not None:
+                self.oracle.browser_pool = None
+        with suppress(Exception):
+            await self.http.close()
+        if getattr(self, "finding_db", None) is not None:
+            with suppress(Exception):
+                self.finding_db.close()
+
     # -- top level --------------------------------------------------------------------
     async def run(self) -> List[Finding]:
         browser_available = False
@@ -1280,17 +1298,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                     self._detector_failed("baseline_stats", exc)
                 self.state.save(force=True)
             finally:
-                # Discovery and scanning can fail or be cancelled before the
-                # success-only teardown below. Always release network/browser
-                # resources so this scanner can be reused in the same process.
-                if self.pool is not None:
-                    with suppress(Exception):
-                        await self.pool.stop()
-                    self.pool = None
-                    if self.oracle is not None:
-                        self.oracle.browser_pool = None
-                with suppress(Exception):
-                    await self.http.close()
+                await self._close_runtime_resources()
 
         if not getattr(self.args, "defer_reports", False):
             self.console.rule("reports & summary")
@@ -4497,20 +4505,94 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 )
             )
 
+    async def _wsdl_operations_for(self, url: str) -> List[Any]:
+        """Enumerate SOAP operations from an explicit or discovered WSDL.
+
+        An explicit ``--wsdl`` file/URL is operator input, so fetching it
+        is scope-exempt; auto-discovery stays in scope.  Declared service
+        addresses are scope-filtered before any request is delivered.
+        """
+        from xoxss.ingestion.wsdl import load_wsdl_file, parse_wsdl
+
+        source = str(getattr(self.args, "wsdl", "") or "").strip()
+        cache_key = source or url
+        cached = self._wsdl_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        operations: List[Any] = []
+
+        def _looks_like_wsdl(text: str) -> bool:
+            lowered = (text or "").lower()
+            return (
+                "<definitions" in lowered
+                or "wsdl/2001" in lowered
+                or "wsdl:" in lowered
+                or "<wsdl" in lowered
+            )
+
+        try:
+            if source.startswith(("http://", "https://")):
+                response = await self.http.get(source, scope_exempt=True)
+                if not getattr(response, "error", None) and _looks_like_wsdl(
+                    str(getattr(response, "text", "") or "")
+                ):
+                    operations = parse_wsdl(str(response.text), default_endpoint=url)
+            elif source:
+                operations = load_wsdl_file(source, default_endpoint=url)
+            else:
+                base = url.split("#", 1)[0]
+                candidate = base + ("&wsdl" if "?" in base else "?wsdl")
+                if self.scope.in_scope(candidate):
+                    response = await self.http.get(candidate, cache=True)
+                    if not getattr(response, "error", None) and _looks_like_wsdl(
+                        str(getattr(response, "text", "") or "")
+                    ):
+                        operations = parse_wsdl(str(response.text), default_endpoint=url)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if source:
+                self._detector_failed("soap", exc, stage="wsdl", url=source)
+            else:
+                self.console.debug(f"WSDL discovery skipped for {truncate(url, 100)}: {exc}")
+
+        resolved: List[Any] = []
+        for operation in operations:
+            endpoint = str(getattr(operation, "endpoint", "") or url)
+            if not endpoint or not self.scope.in_scope(endpoint):
+                self.console.debug(
+                    f"Skipping out-of-scope WSDL operation "
+                    f"{getattr(operation, 'name', '?')}: {truncate(endpoint, 100)}"
+                )
+                continue
+            if endpoint != getattr(operation, "endpoint", ""):
+                operation = replace(operation, endpoint=endpoint)
+            resolved.append(operation)
+        if resolved:
+            self.console.debug(
+                f"WSDL: {len(resolved)} operation(s) from {truncate(source or (url + '?wsdl'), 100)}"
+            )
+        self._wsdl_cache[cache_key] = resolved
+        return resolved
+
     async def _run_soap_probe(self, url: str) -> None:
-        """Probe likely SOAP endpoints with envelope injection (Phase 3)."""
+        """Probe SOAP endpoints with WSDL-enumerated or generic envelopes."""
         if self._stop.is_set():
             return
         from xoxss.injector import build_soap_envelope
+        from xoxss.ingestion.wsdl import build_operation_envelope
 
+        explicit_wsdl = bool(str(getattr(self.args, "wsdl", "") or "").strip())
         cached = await self.fetch_page(url, cache=True)
-        if cached.error or not cached.text:
+        if (cached.error or not cached.text) and not explicit_wsdl:
             return
+        text = "" if cached.error else str(cached.text or "")
+        body_lower = text.lower()
+        content_type = "" if cached.error else cached.header("content-type", "").lower()
         path = urlsplit(url).path.lower()
-        body_lower = cached.text.lower()
-        content_type = cached.header("content-type", "").lower()
         looks_soap = (
-            path.endswith((".asmx", ".svc", ".soap"))
+            explicit_wsdl
+            or path.endswith((".asmx", ".svc", ".soap"))
             or "soap:envelope" in body_lower
             or "text/xml" in content_type
             or "application/soap+xml" in content_type
@@ -4522,6 +4604,83 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             f"<script>/*{marker}*/alert(1)</script>",
             f'">{marker}<svg onload=alert(1)>',
         ]
+        operations = await self._wsdl_operations_for(url)
+        sent = 0
+        for operation in operations:
+            if sent >= 8 or self._stop.is_set():
+                break
+            endpoint = str(getattr(operation, "endpoint", "") or url)
+            operation_name = str(getattr(operation, "name", "operation") or "operation")
+            headers = operation.request_headers()
+            for payload_template in templates:
+                if sent >= 8 or self._stop.is_set():
+                    break
+                try:
+                    envelope = build_operation_envelope(operation, payload_template)
+                except Exception as exc:
+                    self.console.debug(
+                        f"WSDL envelope for {operation_name} could not be built: {exc}"
+                    )
+                    continue
+                try:
+                    response = await self.http.post(
+                        endpoint,
+                        data=envelope,
+                        headers=headers,
+                        test_id=self._test_id(endpoint, operation_name, "soap"),
+                        point_key=self._candidate_id_for_point(
+                            InjectionPoint(
+                                url=endpoint, method="POST", param=operation_name, source="soap"
+                            )
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._detector_failed("soap", exc, stage="delivery", url=endpoint)
+                    continue
+                sent += 1
+                if response is None or response.error or not response.text:
+                    continue
+                if marker not in response.text and payload_template not in response.text:
+                    continue
+                info = analyze_reflection(
+                    response.text, marker, payload_template,
+                    response.header("content-type", ""),
+                )
+                if not info.reflected:
+                    continue
+                header_args = " ".join(
+                    f"-H {shlex.quote(f'{name}: {value}')}" for name, value in headers.items()
+                )
+                self.add_finding(
+                    Finding(
+                        kind="SOAP XSS (reflection)",
+                        url=endpoint,
+                        parameter=operation_name,
+                        method="POST",
+                        payload=payload_template,
+                        evidence=(
+                            f"WSDL operation {operation_name} "
+                            f"({getattr(operation, 'style', 'document')}, SOAP "
+                            f"{getattr(operation, 'soap_version', '1.1')}) reflected "
+                            f"the test payload ({info.detail})"
+                        ),
+                        confidence="medium" if info.executable else "low",
+                        context=info.context or "xml",
+                        detail="SOAP operation reflection; browser execution not confirmed.",
+                        poc_curl=(
+                            f"curl -sk -X POST {shlex.quote(endpoint)} "
+                            f"{header_args} --data {shlex.quote(envelope)}"
+                        ),
+                        source="soap",
+                        subkey=f"soap:{operation_name}",
+                    )
+                )
+                return
+        if operations:
+            return
+        # No WSDL (or no usable operations): keep the generic envelope probe.
         for payload_template in templates:
             if self._stop.is_set():
                 break

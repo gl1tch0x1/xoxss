@@ -419,6 +419,15 @@ def build_parser(
     injection.add_argument("--sxss-trigger-url", action="append", metavar="URL", dest="sxss_trigger_urls", help="additional page(s) known to render stored input; checked first during stored tracing (repeatable)")
     injection.add_argument("--soap", action="store_true", help="probe SOAP/XML endpoints with envelope injection")
     injection.add_argument(
+        "--wsdl",
+        metavar="FILE|URL",
+        default="",
+        help=(
+            "WSDL document (local file or http(s) URL) used to enumerate SOAP "
+            "operations; without it --soap auto-fetches <endpoint>?wsdl"
+        ),
+    )
+    injection.add_argument(
         "--stored-alt-session",
         metavar="COOKIE_HEADER",
         default=None,
