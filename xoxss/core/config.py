@@ -141,6 +141,21 @@ class ScanConfig:
     finding_id: str = ""
     target_report: bool = True
     target_report_dir: str = ""
+    har_file: str = ""
+    request_file: str = ""
+    openapi_file: str = ""
+    postman_file: str = ""
+    ingested_params: Optional[List[str]] = None
+    sxss_trigger_urls: Optional[List[str]] = None
+    soap: bool = False
+    plugins: Optional[List[str]] = None
+    sarif: bool = False
+    findings_jsonl: str = ""
+    mcp: bool = False
+    serve: bool = False
+    api_host: str = "127.0.0.1"
+    api_port: int = 8787
+    api_token: str = ""
     fuzz_words: int = 100
     fuzz_budget: int = 400
     fuzz_param_targets: int = 25
@@ -325,6 +340,7 @@ class ScanConfig:
     state_dir: str = ".xoxss"
     no_state: bool = False
     no_resume: bool = False
+    resume: Optional[str] = None
 
     def __post_init__(self):
         """Validate and normalize configuration."""

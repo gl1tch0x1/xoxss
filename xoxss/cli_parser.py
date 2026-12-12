@@ -130,6 +130,10 @@ def build_parser(
         help="target URL(s) or bare domain(s), e.g. example.com; http:// is assumed when missing",
     )
     parser.add_argument("-l", "--target-list", help="file with one target URL/domain per line")
+    parser.add_argument("--har", dest="har_file", metavar="PATH", default="", help="ingest targets/parameters from a HAR archive file")
+    parser.add_argument("--request", dest="request_file", metavar="PATH", default="", help="ingest one raw HTTP request (Burp-style) from a file")
+    parser.add_argument("--openapi-file", dest="openapi_file", metavar="PATH", default="", help="ingest targets/parameters from an OpenAPI/Swagger JSON file")
+    parser.add_argument("--postman", dest="postman_file", metavar="PATH", default="", help="ingest targets/parameters from a Postman collection JSON file")
     parser.add_argument("--version", action="version", version=f"{app_name} {version}")
     parser.add_argument(
         "--profile", choices=("quick", "balanced", "deep"), default="balanced",
@@ -412,6 +416,8 @@ def build_parser(
     injection.add_argument("--no-dom", dest="dom", action="store_false", help="disable DOM XSS analysis")
     injection.add_argument("--stored", action="store_true", help="look for persisted (stored) payloads")
     injection.add_argument("--stored-pages", type=int, default=10, help="pages checked for stored XSS (default: 10)")
+    injection.add_argument("--sxss-trigger-url", action="append", metavar="URL", dest="sxss_trigger_urls", help="additional page(s) known to render stored input; checked first during stored tracing (repeatable)")
+    injection.add_argument("--soap", action="store_true", help="probe SOAP/XML endpoints with envelope injection")
     injection.add_argument(
         "--stored-alt-session",
         metavar="COOKIE_HEADER",
@@ -927,6 +933,20 @@ def build_parser(
         help="re-run one finding from a previous JSON report (one request + one browser check)",
     )
     output.add_argument(
+        "--plugin",
+        action="append",
+        metavar="PATH",
+        dest="plugins",
+        help="load a plugin module (extra_payloads/auth_headers/refresh_auth/analyze_finding hooks); repeatable",
+    )
+    output.add_argument("--sarif", action="store_true", help="also write SARIF report (shorthand for --report ...,sarif)")
+    output.add_argument("--findings-jsonl", metavar="PATH", default="", help="append confirmed findings as JSONL to PATH at scan end")
+    output.add_argument("--mcp", action="store_true", help="run the MCP server over stdio (equivalent to the `mcp` subcommand)")
+    output.add_argument("--serve", action="store_true", help="run the REST API server (equivalent to the `server` subcommand)")
+    output.add_argument("--api-host", default="127.0.0.1", help="REST API bind host (default: 127.0.0.1 loopback only)")
+    output.add_argument("--api-port", type=int, default=8787, help="REST API bind port (default: 8787)")
+    output.add_argument("--api-token", default="", help="REST API bearer token (or XOXSS_API_TOKEN env; required to start)")
+    output.add_argument(
         "--list-findings",
         action="store_true",
         help="list candidate findings from the local finding database (lifecycle + PoC status) and exit",
@@ -959,6 +979,15 @@ def build_parser(
     persistence.add_argument("--state-dir", default=default_state_dir, help="state/report root (default: .xoxss)")
     persistence.add_argument("--no-state", action="store_true", help="disable checkpoints")
     persistence.add_argument("--no-resume", action="store_true", help="ignore and reset the existing checkpoint")
+    persistence.add_argument(
+        "--resume",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="SCAN_ID",
+        dest="resume",
+        help="resume a previous scan by checkpoint id (stem or digest prefix); bare --resume enables resume for the named target",
+    )
 
     misc = parser.add_argument_group("misc", "utilities and diagnostics")
     misc.add_argument("--list-payloads", action="store_true", help="print built-in payloads and exit")

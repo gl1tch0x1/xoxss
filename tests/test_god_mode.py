@@ -65,6 +65,7 @@ OPERATOR_FLAGS: frozenset[str] = frozenset({
     "list_payloads",
     "list_tampers",
     "mass",
+    "mcp",  # interface selector (stdio transport), not a scan capability
     "no_browser",
     "no_color",
     "no_planner",  # disables planner-driven scheduling; god mode keeps it on
@@ -73,6 +74,8 @@ OPERATOR_FLAGS: frozenset[str] = frozenset({
     "param_audit",
     "profile_run",
     "quiet",
+    "sarif",  # output selector; god reports already include SARIF via --report all
+    "serve",  # interface selector (REST transport), not a scan capability
     "remote_payloads",  # third-party payload downloads stay opt-in
     "show_browser",
     "show_secrets",  # secret masking stays on

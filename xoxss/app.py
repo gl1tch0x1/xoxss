@@ -116,6 +116,84 @@ def _print_requested_listing(args: argparse.Namespace) -> Optional[int]:
     return None
 
 
+def _resolve_resume_target(args: argparse.Namespace, console: Console) -> Optional[int]:
+    """Resolve ``--resume <scan_id>`` to its checkpoint's target URL.
+
+    Bare ``--resume`` (empty value) keeps the default automatic resume for
+    the named target.  An explicit scan-id prefix must match a checkpoint
+    under the state directory; the recovered target seeds the scan when no
+    positional target was given.
+    """
+    scan_id = str(getattr(args, "resume", "") or "").strip()
+    if not scan_id:
+        return None
+    from xoxss.core.state import find_checkpoint, load_checkpoint_target
+
+    state_dir = str(getattr(args, "state_dir", None) or ".xoxss")
+    checkpoint = find_checkpoint(state_dir, scan_id)
+    if checkpoint is None:
+        console.error(f"No checkpoint matches scan id '{scan_id}' under {state_dir}")
+        return 2
+    target = load_checkpoint_target(checkpoint)
+    if not target:
+        console.error(f"Checkpoint {checkpoint.name} has no recorded target")
+        return 2
+    if not getattr(args, "target", None):
+        args.target = [target]
+    console.info(f"Resuming scan {checkpoint.stem}: {target}", important=True)
+    return None
+
+
+def _apply_ingestion(args: argparse.Namespace, console: Console) -> Optional[int]:
+    """Ingest targets/params from HAR / raw request / spec files (Phase 3).
+
+    Discovered origins are appended to the positional target list and
+    parameter names are seeded for mining.  Returns an exit code on
+    ingestion failure, else None.
+    """
+    from xoxss.ingestion.har import parse_har_entries, targets_and_params
+    from xoxss.ingestion.request_parser import parse_raw_request
+    from xoxss.ingestion.spec_import import load_spec_entries
+
+    targets: List[str] = list(getattr(args, "target", None) or [])
+    params: set = set(getattr(args, "ingested_params", None) or [])
+    sources = [
+        (getattr(args, "har_file", ""), "har"),
+        (getattr(args, "request_file", ""), "request"),
+        (getattr(args, "openapi_file", ""), "openapi"),
+        (getattr(args, "postman_file", ""), "postman"),
+    ]
+    for path_value, kind in sources:
+        if not path_value:
+            continue
+        try:
+            if kind == "har":
+                entries = list(parse_har_entries(path_value))
+            elif kind == "request":
+                from pathlib import Path as _Path
+
+                entries = [parse_raw_request(_Path(path_value).read_text(encoding="utf-8-sig", errors="replace"))]
+            else:
+                entries = load_spec_entries(path_value, kind)
+            found_targets, found_params = targets_and_params(entries)
+        except Exception as exc:
+            console.error(f"Ingestion failed for --{kind} {path_value}: {exc}")
+            return 2
+        for target in found_targets:
+            if target not in targets:
+                targets.append(target)
+        params.update(found_params)
+        console.info(
+            f"Ingested {kind} {path_value}: {len(found_targets)} target(s), "
+            f"{len(found_params)} parameter(s)",
+            important=True,
+        )
+    args.target = targets
+    if params:
+        args.ingested_params = sorted(params)
+    return None
+
+
 def _run_findings_inspector(args: argparse.Namespace, console: Console) -> int:
     """List candidate findings from the local finding database.
 
@@ -521,9 +599,57 @@ def _run_full_scan(args: argparse.Namespace, console: Console) -> int:
     return code
 
 
+def _run_mcp_mode(console: Console) -> int:
+    from xoxss.interfaces.mcp_server import serve
+
+    try:
+        serve()
+    except RuntimeError as exc:
+        console.error(str(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def _run_api_mode(args: argparse.Namespace, console: Console) -> int:
+    from xoxss.interfaces.api_server import serve
+
+    token = str(getattr(args, "api_token", "") or os.environ.get("XOXSS_API_TOKEN", ""))
+    if not token:
+        console.error(
+            "REST API requires a bearer token: pass --api-token or set XOXSS_API_TOKEN"
+        )
+        return 2
+    host = str(getattr(args, "api_host", "127.0.0.1") or "127.0.0.1")
+    port = int(getattr(args, "api_port", 8787) or 8787)
+    console.info(f"REST API listening on http://{host}:{port} (bearer auth required)", important=True)
+    try:
+        serve(host, port, token)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args, explicit_flags, god_mode_requested = _parse_args(argv)
+    # Spec subcommands (`xoxss mcp`, `xoxss server`) map onto mode flags so
+    # the existing positional-target CLI shape is preserved.
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
+    special_mode = ""
+    if raw_args and raw_args[0] in ("mcp", "server"):
+        special_mode = raw_args[0]
+        raw_args = raw_args[1:]
+    args, explicit_flags, god_mode_requested = _parse_args(raw_args)
+    if special_mode == "mcp":
+        args.mcp = True
+    elif special_mode == "server":
+        args.serve = True
     _apply_profile(args, explicit_flags, god_mode_requested)
+    if getattr(args, "sarif", False):
+        formats = [item.strip() for item in str(args.report).split(",") if item.strip()]
+        if "sarif" not in formats and "all" not in formats:
+            formats.append("sarif")
+            args.report = ",".join(formats)
 
     listing = _print_requested_listing(args)
     if listing is not None:
@@ -533,8 +659,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verbose=args.verbose, quiet=args.quiet, log_file=args.output,
         events_file=getattr(args, "events_jsonl", None),
     )
+    if getattr(args, "mcp", False):
+        # Stdio MCP transport owns stdout: banner/logs would corrupt JSON-RPC.
+        args.quiet = True
+        console.quiet = True
     if getattr(args, "doctor", False):
         return run_doctor(console, args)
+    resume_error = _resolve_resume_target(args, console)
+    if resume_error is not None:
+        return resume_error
+    ingestion_error = _apply_ingestion(args, console)
+    if ingestion_error is not None:
+        return ingestion_error
+    if getattr(args, "mcp", False):
+        return _run_mcp_mode(console)
+    if getattr(args, "serve", False):
+        return _run_api_mode(args, console)
     if getattr(args, "list_findings", False):
         return _run_findings_inspector(args, console)
     if not args.quiet:

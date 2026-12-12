@@ -165,5 +165,16 @@ class ReportingMixin:
             except Exception as exc:
                 self.console.warn(f"Failed to write {fmt} report: {exc}")
 
+        findings_jsonl = str(getattr(self.args, "findings_jsonl", "") or "")
+        if findings_jsonl:
+            try:
+                jsonl_path = Path(findings_jsonl)
+                jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                with jsonl_path.open("a", encoding="utf-8") as handle:
+                    for finding in self.report_findings:
+                        handle.write(json.dumps(finding.to_dict(), ensure_ascii=False) + "\n")
+            except OSError as exc:
+                self.console.warn(f"Failed to write findings JSONL {findings_jsonl}: {exc}")
+
         if written:
             self.console.info("Reports: " + ", ".join(written), important=False)

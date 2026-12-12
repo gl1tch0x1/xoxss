@@ -235,6 +235,7 @@ from xoxss.scan.mass import run_mass as run_mass
 from xoxss.scan.mass import cookies_from_text, parse_cookie_file, parse_cookies, parse_headers
 from xoxss.scan.reflection import (
     ReflectionInfo,
+    analyze_reflection,
 )
 
 try:
@@ -310,6 +311,7 @@ from xoxss.utils.console import (
 )
 from xoxss.core.http import HttpEngine, HttpResponse, SENSITIVE_HEADERS, USER_AGENT
 from xoxss.core.finding_db import FindingDB
+from xoxss.plugins import collect_refresh_headers, load_plugins, run_analyzers
 from xoxss.core.state import StateStore
 # Re-exported for ``xoxss.app`` and the CLI; the implementation lives in
 # :mod:`xoxss.replay` so this 6k-line module stays focused on scanning.
@@ -490,6 +492,8 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 self.diff_observations = list(saved_diffs)[-500:]
         except Exception as exc:
             self._detector_failed("state_resume", exc, stage="marker/diff import")
+        # Plugins (Phase 4): extra payloads, auth headers, analyzer hooks.
+        self.plugins = load_plugins(getattr(args, "plugin", None) or getattr(args, "plugins", None) or [], console)
         # A corpus can hold thousands of entries; when several targets are scanned
         # in one run, parse it once and share the read-only engine.
         cached_payloads = getattr(args, "_payload_engine", None)
@@ -510,6 +514,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         # Framework bypasses are registered per target; fork the cached engine
         # so one target's registrations never leak into the next target's pool.
         self.payloads = cached_payloads.clone()
+        self._attach_plugin_payloads()
         self.stats.payload_pool = cached_payloads.total_pool_size
         
         # Framework bypass detector
@@ -564,7 +569,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.http = HttpEngine(
             console,
             self.stats,
-            headers=self._parse_headers(args.headers),
+            headers={**self._parse_headers(args.headers), **self.plugins.auth_headers},
             cookies=self._cookies,
             timeout=args.timeout,
             retries=args.retries,
@@ -717,7 +722,9 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         self.external_summary: str = ""
         self._mined_params: Dict[str, List[str]] = {}
         self._browser_points: Dict[str, List[InjectionPoint]] = {}
-        self.discovered_param_names: List[str] = []
+        self.discovered_param_names: List[str] = list(
+            dict.fromkeys(getattr(args, "ingested_params", None) or [])
+        )
         self._param_wordlist_cache: Optional[List[str]] = None
         self._ast_seen: Set[str] = set()
 
@@ -1036,6 +1043,16 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 )
             )
 
+    def _attach_plugin_payloads(self) -> None:
+        """Append plugin payloads to this scanner's cloned payload pool."""
+        plugins = getattr(self, "plugins", None)
+        if plugins is None:
+            return
+        for plugin_payload in plugins.payloads:
+            if plugin_payload not in self.payloads._seen:
+                self.payloads._seen.add(plugin_payload)
+                self.payloads.payloads.setdefault("html", []).append(plugin_payload)
+
     def _resolve_target_dirs(self, args: Any) -> Tuple[str, str, Optional[Path]]:
         """Resolve effective (state_dir, report_dir, target_dir) for this scan.
 
@@ -1130,6 +1147,13 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         browser_available = False
         try:
             await self.http.start()
+            # Plugin auth refresh: merge fresh headers into the engine base
+            # headers (credential pinning still applies per request).
+            plugins = getattr(self, "plugins", None)
+            if plugins is not None and plugins.refreshers:
+                refreshed = collect_refresh_headers(plugins, self.console)
+                if refreshed:
+                    self.http.base_headers.update(refreshed)
             resumed = self.state.load()
             if resumed and not self.args.no_resume:
                 self._load_state()
@@ -2283,11 +2307,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 and cached_page.text
                 and self.graphql_xss.detect_graphql_endpoint(cached_page.text)
             ):
-                marker = unique_token("graphql", 10)
-                vectors = self.graphql_xss.generate_xss_vectors([], marker)
-                self.console.info(
-                    f"GraphQL XSS: {len(vectors)} vectors detected for {url}"
-                )
+                await self._run_graphql_xss(url)
+
+        if getattr(self.args, "soap", False):
+            await self._run_soap_probe(url)
 
         if getattr(self.args, "csp_bypass", False) and self.csp_bypass:
             await self._report_csp_bypasses(url)
@@ -2951,6 +2974,25 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             point_key=point_key,
         )
 
+    async def _drop_blind_header_probes(self, point: InjectionPoint, payload: str) -> int:
+        """Drop one blind payload into logged header fields; returns sends."""
+        sent = 0
+        for header_name in ("User-Agent", "Referer", "X-Forwarded-For"):
+            try:
+                result = await self.http.get(
+                    point.url,
+                    headers={header_name: payload},
+                    test_id=self._test_id(point.url, point.param, "blind-header"),
+                    point_key=self._candidate_id_for_point(point),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+            if result is not None and not getattr(result, "error", None):
+                sent += 1
+        return sent
+
     async def inject_blind(self, point: InjectionPoint) -> None:
         """Send out-of-band payloads to a point, independent of reflection."""
         if (
@@ -3006,6 +3048,17 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             self.stats.payloads += 1
             if result is not None and not result.error:
                 sent.append(payload)
+
+        # Blind auto-drop into logged header fields (User-Agent / Referer /
+        # X-Forwarded-For): classic blind-XSS sinks where attacker input
+        # lands in admin or log viewers.  Bounded to the first (script)
+        # payload across three headers, correlated by the same marker.
+        if selected:
+            header_payload = sent[0] if sent else self.transform_payload(selected[0].template)
+            dropped = await self._drop_blind_header_probes(point, header_payload)
+            self.stats.payloads += dropped
+            if dropped and not sent:
+                sent.append(header_payload)
 
         if not sent:
             return
@@ -3319,6 +3372,9 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                 db.supersede(supersedes.finding_id, finding.finding_id)
         except Exception as exc:  # pragma: no cover - DB must never break a scan
             self.console.debug(f"Finding DB record failed for {finding.finding_id}: {exc}")
+        plugins = getattr(self, "plugins", None)
+        if plugins is not None and plugins.analyzers:
+            run_analyzers(plugins, finding.to_dict(), self.console)
 
     def _persist_lead(self, finding: Finding) -> None:
         """Checkpoint a lead under ``state.extra['leads']`` (never findings).
@@ -4328,6 +4384,200 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                         ],
                     })
                     self.console.debug(f"Trusted Types audit: {len(tt_analysis.issues)} issue(s) on {url}")
+
+    async def _run_graphql_xss(self, url: str) -> None:
+        """Deliver GraphQL XSS vectors as read-only query operations.
+
+        Introspect (read-only), extract fields, generate vectors, and send
+        only `query` operations (mutations can change state and stay a
+        manual step).  Reflected payload templates are reported through
+        the normal evidence gates — JSON reflection is inert, so these
+        land as leads unless the endpoint renders HTML.
+        """
+        analyzer = self.graphql_xss
+        if analyzer is None or self._stop.is_set():
+            return
+        from xoxss.injector import build_graphql_request
+
+        fields: List[Any] = []
+        try:
+            intro = await self.http.post(
+                url,
+                json_body={"query": analyzer.INTROSPECTION_QUERY},
+                test_id=self._test_id(url, "graphql", "graphql-introspection"),
+                point_key=self._candidate_id_for_point(
+                    InjectionPoint(url=url, method="POST", param="graphql", source="graphql")
+                ),
+            )
+            if intro is not None and not intro.error and intro.text:
+                payload = json.loads(intro.text)
+                # extract_fields_from_schema expects the full response envelope.
+                fields = analyzer.extract_fields_from_schema(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._detector_failed("graphql_xss", exc, stage="introspection", url=url)
+            return
+        if not fields:
+            return
+        marker = unique_token("graphql", 10)
+        try:
+            vectors = analyzer.generate_xss_vectors(fields[:5], marker)
+        except Exception as exc:
+            self._detector_failed("graphql_xss", exc, stage="vectors", url=url)
+            return
+        sent = 0
+        for vector in vectors:
+            if sent >= 8 or self._stop.is_set():
+                break
+            operation = getattr(vector, "operation", None)
+            op_text = str(getattr(operation, "value", operation) or "query").lower()
+            if "mutation" in op_text:
+                continue  # state-changing operations stay manual (see _analyze_graphql)
+            argument = str(getattr(vector, "argument", "input") or "input")
+            field_name = str(getattr(vector, "field", "") or "")
+            if not field_name:
+                continue
+            payload_template = str(getattr(vector, "payload_template", "") or "")
+            body = build_graphql_request(
+                f"query {{ {field_name}({argument}: $v) }}",
+                {argument: payload_template},
+                payload=payload_template,
+                variable=argument,
+            )
+            # variables dict already carries the payload under $v's name.
+            body["variables"] = {argument: payload_template}
+            try:
+                response = await self.http.post(
+                    url,
+                    json_body=body,
+                    test_id=self._test_id(url, argument, "graphql"),
+                    point_key=self._candidate_id_for_point(
+                        InjectionPoint(url=url, method="POST", param=argument, source="graphql")
+                    ),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("graphql_xss", exc, stage="delivery", url=url)
+                continue
+            sent += 1
+            if response is None or response.error or not response.text:
+                continue
+            if marker not in response.text and payload_template not in response.text:
+                continue
+            info = analyze_reflection(
+                response.text, marker, payload_template,
+                response.header("content-type", ""),
+            )
+            if not info.reflected:
+                continue
+            confidence = "medium" if info.executable else "low"
+            self.add_finding(
+                Finding(
+                    kind="GraphQL XSS (reflection)",
+                    url=url,
+                    parameter=argument,
+                    method="POST",
+                    payload=payload_template,
+                    evidence=(
+                        f"GraphQL field {field_name} reflected the test payload "
+                        f"({info.detail}); operation={op_text}"
+                    ),
+                    confidence=confidence,
+                    context=info.context or "json",
+                    detail="GraphQL variable reflection; browser execution not confirmed.",
+                    poc_curl=(
+                        f"curl -sk -X POST {shlex.quote(url)} "
+                        f"-H 'Content-Type: application/json' "
+                        f"--data {shlex.quote(json.dumps(body, ensure_ascii=False))}"
+                    ),
+                    source="graphql",
+                    subkey=f"graphql:{field_name}:{argument}",
+                )
+            )
+
+    async def _run_soap_probe(self, url: str) -> None:
+        """Probe likely SOAP endpoints with envelope injection (Phase 3)."""
+        if self._stop.is_set():
+            return
+        from xoxss.injector import build_soap_envelope
+
+        cached = await self.fetch_page(url, cache=True)
+        if cached.error or not cached.text:
+            return
+        path = urlsplit(url).path.lower()
+        body_lower = cached.text.lower()
+        content_type = cached.header("content-type", "").lower()
+        looks_soap = (
+            path.endswith((".asmx", ".svc", ".soap"))
+            or "soap:envelope" in body_lower
+            or "text/xml" in content_type
+            or "application/soap+xml" in content_type
+        )
+        if not looks_soap:
+            return
+        marker = unique_token("soap", 10)
+        templates = [
+            f"<script>/*{marker}*/alert(1)</script>",
+            f'">{marker}<svg onload=alert(1)>',
+        ]
+        for payload_template in templates:
+            if self._stop.is_set():
+                break
+            try:
+                envelope = build_soap_envelope(None, payload_template)
+            except Exception:
+                continue
+            try:
+                response = await self.http.post(
+                    url,
+                    data=envelope,
+                    headers={"Content-Type": "text/xml; charset=utf-8"},
+                    test_id=self._test_id(url, "soap", "soap"),
+                    point_key=self._candidate_id_for_point(
+                        InjectionPoint(url=url, method="POST", param="soap-body", source="soap")
+                    ),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._detector_failed("soap", exc, stage="delivery", url=url)
+                continue
+            if response is None or response.error or not response.text:
+                continue
+            if marker not in response.text and payload_template not in response.text:
+                continue
+            info = analyze_reflection(
+                response.text, marker, payload_template,
+                response.header("content-type", ""),
+            )
+            if not info.reflected:
+                continue
+            confidence = "medium" if info.executable else "low"
+            self.add_finding(
+                Finding(
+                    kind="SOAP XSS (reflection)",
+                    url=url,
+                    parameter="soap-body",
+                    method="POST",
+                    payload=payload_template,
+                    evidence=(
+                        f"SOAP envelope payload reflected ({info.detail})"
+                    ),
+                    confidence=confidence,
+                    context=info.context or "xml",
+                    detail="SOAP body reflection; browser execution not confirmed.",
+                    poc_curl=(
+                        f"curl -sk -X POST {shlex.quote(url)} "
+                        f"-H 'Content-Type: text/xml; charset=utf-8' "
+                        f"--data {shlex.quote(envelope)}"
+                    ),
+                    source="soap",
+                    subkey="soap:body",
+                )
+            )
+            return
 
     def _analyze_graphql(self, url: str, body: str, content_type: str) -> None:
         """Detect GraphQL endpoints and flag open introspection (--graphql)."""

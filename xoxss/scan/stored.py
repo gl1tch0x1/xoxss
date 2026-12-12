@@ -287,13 +287,18 @@ class StoredMixin:
         )
         return False
 
-    async def check_stored(self, point: InjectionPoint, token: str, payload: str) -> Optional[str]:
-        if not self.args.stored:
-            return None
-        self._stored_hit_response = None
-        self._stored_hit_info = None
-        self._stored_hit_stable = False
+    def _stored_candidate_pages(self, point: InjectionPoint) -> List[str]:
+        """Pages to poll for stored persistence, trigger URLs first.
+
+        `--sxss-trigger-url` pages (known render locations for stored
+        input) are checked before the submission page's own render
+        variants and previously discovered pages.
+        """
         candidates: List[str] = []
+        scope = getattr(self, "scope", None)
+        for trigger in getattr(self.args, "sxss_trigger_urls", None) or []:
+            if trigger and (scope is None or scope.in_scope(str(trigger))):
+                candidates.append(str(trigger))
         if point.page_url:
             candidates.append(point.page_url)
             # Cross-surface render variants of the primary page: payloads
@@ -317,6 +322,15 @@ class StoredMixin:
                     )
         candidates.extend(self.state.extra.get("discovered", [])[: self.args.stored_pages])
         candidates.extend(sorted(self.state.scanned)[: self.args.stored_pages])
+        return candidates
+
+    async def check_stored(self, point: InjectionPoint, token: str, payload: str) -> Optional[str]:
+        if not self.args.stored:
+            return None
+        self._stored_hit_response = None
+        self._stored_hit_info = None
+        self._stored_hit_stable = False
+        candidates = self._stored_candidate_pages(point)
         seen: Set[str] = set()
         for page in candidates[: self.args.stored_pages]:
             normalized = normalize_url(page)

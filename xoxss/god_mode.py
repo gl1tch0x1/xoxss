@@ -174,6 +174,7 @@ def apply_god_preset(
     args.trusted_types = True
     args.graphql = True
     args.graphql_xss = True
+    args.soap = True
     args.websocket = True
     args.ws_active = True
     args.file_upload = True

@@ -36,6 +36,8 @@ dependencies = [
 browser = ["selenium>=4.22.0", "webdriver-manager>=4.0.1"]
 interactsh = ["cryptography>=42"]
 playwright = ["playwright>=1.40"]
+dom = ["playwright>=1.40"]
+mcp = ["mcp>=1.2"]
 http2 = ["curl_cffi>=0.7"]
 ast = ["tree-sitter>=0.23", "tree-sitter-javascript>=0.23"]
 redis = ["redis>=5.0"]

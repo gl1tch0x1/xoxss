@@ -20,6 +20,45 @@ def _slugify(value: str, maxlen: int = 48) -> str:
     return (slug or "target")[:maxlen]
 
 
+def checkpoint_scan_id(path: Any) -> str:
+    """Scan id of a checkpoint file: its filename stem (`<host>-<digest12>`)."""
+    return Path(path).stem
+
+
+def list_checkpoints(state_dir: Any) -> List[Path]:
+    """All checkpoint files under `<state_dir>/state/`, newest first."""
+    root = Path(state_dir) / "state"
+    if not root.is_dir():
+        return []
+    return sorted(
+        root.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True
+    )
+
+
+def find_checkpoint(state_dir: Any, scan_id: str) -> Optional[Path]:
+    """Resolve a scan id (full stem or digest prefix) to a checkpoint file."""
+    wanted = (scan_id or "").strip()
+    if not wanted:
+        return None
+    for candidate in list_checkpoints(state_dir):
+        stem = candidate.stem
+        digest = stem.rsplit("-", 1)[-1]
+        if stem == wanted or digest == wanted or digest.startswith(wanted):
+            return candidate
+    return None
+
+
+def load_checkpoint_target(path: Any) -> str:
+    """Target URL stored in a checkpoint file ('' when unreadable)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if isinstance(data, dict):
+        return str(data.get("target") or "")
+    return ""
+
+
 def _normalize_url(url: str) -> str:
     parts = urlsplit(url.strip())
     scheme = (parts.scheme or "http").lower()

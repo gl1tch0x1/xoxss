@@ -10,7 +10,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY xoxss ./xoxss
 COPY xoxss.py ./
 
-RUN pip install --no-cache-dir . \
+RUN pip install --no-cache-dir ".[mcp]" \
     && useradd --create-home --uid 10001 scanner \
     && mkdir -p /data \
     && chown scanner:scanner /data
