@@ -9,7 +9,7 @@
 **Advanced, persistent, context-aware XSS scanner for authorized security testing.**
 
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#requirements)
-![Version](https://img.shields.io/badge/version-2.1.1-informational.svg)
+![Version](https://img.shields.io/badge/version-2.2.0-informational.svg)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](docs/SECURITY.md)
 [![Contributing](https://img.shields.io/badge/contributions-welcome-brightgreen.svg)](docs/CONTRIBUTING.md)
@@ -29,7 +29,10 @@ XOXSS (`xoxss`) is a Python XSS scanner built around one rule: **evidence before
 findings**. It probes over HTTP first, classifies the reflection context, and only then
 asks a real browser to prove execution. The same engine also covers passive
 reconnaissance, JavaScript intelligence, OpenAPI operations, blind XSS through
-out-of-band callbacks, prototype pollution, and large URL-list triage.
+out-of-band callbacks, prototype pollution, and large URL-list triage. Targets and
+parameters can be seeded from captured traffic or API specifications (HAR, raw
+requests, OpenAPI/Swagger, Postman, WSDL), and scans can be driven programmatically
+through an MCP server or a token-authenticated REST API.
 
 It is designed for three kinds of work:
 
@@ -167,6 +170,12 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   backend resolves shadowed variables and closures in minified bundles; the regex
   analyzer remains available via `XOXSS_AST_BACKEND=regex`.
 - OpenAPI/Swagger discovery, including path parameters and JSON/form request bodies.
+- **Structured input ingestion:** seed targets and parameter names offline from a HAR
+  capture (`--har`), a raw HTTP request (`--request`), an OpenAPI/Swagger document
+  (`--openapi-file`), a Postman collection (`--postman`), or a WSDL 1.1 service
+  description (`--wsdl`, which also seeds the declared endpoints/operations and
+  implies `--soap`). Ingested files are size-capped before parsing, and XML inputs
+  reject DOCTYPE/ENTITY declarations.
 - Passive subdomain enumeration (crt.sh, certspotter, HackerTarget, OTX, urlscan,
   RapidDNS) with DNS resolution and wildcard detection, and historic URL mining
   (Wayback, Common Crawl, urlscan, OTX); the passive collectors surface per-source
@@ -177,7 +186,10 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
 - Multi-header reflection probing: one marker per candidate header in a single request,
   with an executable-payload follow-up only for headers that actually reflect.
 - Internal path fuzzing with soft-404 detection, hidden-parameter mining, and parameter
-  fuzzing on endpoints that expose no query string.
+  fuzzing on endpoints that expose no query string. The bundled 1,025-entry wordlist is
+  merged with locally installed SecLists when detected (`XOXSS_SECLIST_DIR` /
+  `XOXSS_WORDLIST_DIR`), and fuzzing can span the target host plus the top discovered
+  subdomains (`--fuzz-hosts`).
 - Optional orchestration of installed `subfinder`, `gau`, `waybackurls`, `katana`,
   `httpx`, `arjun`, `x8`, `dalfox`, `nuclei`, `kxss` and `wfuzz` binaries.
 
@@ -276,7 +288,31 @@ The CLI is the stable interface. `python xoxss.py`, `python -m xoxss` and the in
   a unique marker must appear on a fresh object before gadget exploitation
   (jQuery, DOMPurify allow-lists, Vue, Lodash, js-xss, …) is attempted.
 - Optional browser screenshots for confirmed findings; preflight diagnostics with
-  `--doctor`.
+  `--doctor` (which also reports which optional fast backends are installed).
+- **Structured protocol probes:** GraphQL XSS vectors are delivered as read-only
+  `query` operations only — `mutation` vectors are never sent automatically because
+  they can change server state. SOAP endpoints are probed with WSDL-enumerated
+  operations (correct endpoint, `SOAPAction`/SOAP 1.2 action and body element names
+  for document/literal and RPC styles; `<endpoint>?wsdl` is auto-fetched in scope),
+  falling back to a generic envelope probe when no WSDL is available. Declared WSDL
+  endpoints outside the scan scope are skipped.
+- **Optional fast backends (`xoxss[fast]`):** `orjson` (JSON), `lxml` (XXE-hardened
+  XML), `selectolax` (crawler script/link harvesting) and `pydantic` (REST request
+  validation) are capability-detected in `xoxss/compat.py`; every path falls back to
+  the stdlib/BeautifulSoup implementation when the extra is absent. `httpx` is
+  reported as an optional adapter backend only — it never replaces the
+  budget/scope-enforcing `HttpEngine`.
+- **Automation interfaces:** an MCP server over stdio (`xoxss mcp` / `--mcp`, tools
+  `scan_url`, `inspect_filter_profile`, `get_findings`) and a loopback REST API
+  (`xoxss server` / `--serve`) with mandatory bearer-token auth and bounded job
+  execution (2 concurrent scans, 200 retained terminal jobs). See
+  [Interfaces](#interfaces-mcp-server-rest-api-plugins).
+- **Plugin hooks (`--plugin PATH`, repeatable):** plain Python modules defining any
+  of `extra_payloads()`, `auth_headers()`, `refresh_auth()` or
+  `analyze_finding(finding)`; broken plugins warn and are skipped, never aborting
+  the scan.
+- Streaming confirmed findings as JSONL from full scans (`--findings-jsonl PATH`),
+  independent of mass-mode `--jsonl`.
 
 ## How it works
 
@@ -382,7 +418,7 @@ parameter — no cookies or session data.
 
 | Component | Required | Notes |
 |---|---|---|
-| Python | **3.9+** | CI covers 3.9 through 3.13. |
+| Python | **3.9+** | CI covers 3.9 through 3.14. |
 | `aiohttp` | Yes | HTTP engine, concurrency, retries. |
 | `aiodns` | Yes | Asynchronous DNS on supported event loops; threaded resolver fallback elsewhere. |
 | `beautifulsoup4` | Yes | HTML parsing and form extraction. |
@@ -457,8 +493,8 @@ pip install .
 # add browser verification (Selenium + webdriver-manager)
 pip install ".[browser]"
 
-# install with all optional extras (browser, interactsh, playwright, http2, ast, fast, dev)
-pip install ".[browser,playwright,interactsh,http2,ast,fast,dev]"
+# install with all optional extras (browser, interactsh, playwright, http2, ast, fast, mcp, dev)
+pip install ".[browser,playwright,interactsh,http2,ast,fast,mcp,dev]"
 playwright install chromium
 ```
 
@@ -485,7 +521,10 @@ The updater detects multi-remote configurations, automatically tracks upstream b
 ### Docker deployment
 
 The bundled Docker image is intentionally HTTP-only: no browser, no external scanners,
-non-root user — suitable for reflection checks in CI:
+non-root user — suitable for reflection checks in CI. It installs the core package
+plus the `[mcp]` extra, so the MCP server (`xoxss mcp`) and the REST API
+(`xoxss server`, loopback by default — publish a port explicitly to expose it) run
+from the same image:
 
 ```bash
 docker build -t xoxss .
@@ -503,8 +542,10 @@ xoxss --doctor
 xoxss --doctor --no-browser     # HTTP-only deployment
 ```
 
-`--doctor` also reports `DISPLAY`/`WAYLAND_DISPLAY` and whether a system
-Chromium/Chrome binary was autodetected. XOXSS checks `XOXSS_CHROMIUM`,
+`--doctor` also reports `DISPLAY`/`WAYLAND_DISPLAY`, whether a system
+Chromium/Chrome binary was autodetected, and which optional fast backends are
+installed (`orjson`, `lxml`, `selectolax`, `pydantic`, `httpx` — missing ones are
+warnings, since every fast path has a stdlib fallback). XOXSS checks `XOXSS_CHROMIUM`,
 `CHROME_BIN`, common Linux/macOS paths (`/usr/bin/chromium`,
 `/usr/bin/google-chrome`, snap paths, …) and the Windows install
 directories before asking Selenium Manager to download a driver. Headed mode
@@ -542,6 +583,12 @@ xoxss https://target.tld --crawl --deep \
 
 # 5. Triage a large URL list without a browser
 xoxss -l urls.txt --mass --jsonl findings.jsonl --concurrency 32
+
+# 6. SOAP service from its WSDL alone (seeds endpoints/operations; implies --soap)
+xoxss --wsdl service.wsdl --no-browser
+
+# 7. Seed targets/parameters from captured traffic, then scan
+xoxss --har capture.har --no-browser
 ```
 
 ### Auto mode (`--auto`)
@@ -590,10 +637,12 @@ When no target or target list is supplied, XOXSS reads one URL per line from pip
 standard input. For example: `httpx -silent -l hosts.txt | python -m xoxss --mass --jsonl findings.jsonl`.
 | `--crawl` / `--deep` | Crawl before scanning / deep preset (depth ≥ 5, ≥ 1500 URLs, discovery, path probing, parameter fuzzing). |
 | `--crawl-depth N` / `--max-urls N` | Crawl depth (default `3`) and scan budget (default `500`). |
-| `--discover` / `--discover-paths` | Parse robots.txt, sitemaps and JavaScript (on by default) / probe 41 common endpoint paths. |
+| `--discover` / `--no-discover` / `--discover-paths` | Parse robots.txt, sitemaps and JavaScript (on by default; `--no-discover` disables) / probe 41 common endpoint paths. |
+| `--cluster-limit N` | Maximum sampled URLs per URL cluster during crawling (default `5`). |
 | `--endpoint-wordlist PATH` | Extra paths for `--discover-paths`. |
 | `--js-files N` | Maximum JavaScript files parsed per scan (default `25`). |
-| `--fuzz-params` / `--fuzz-param-limit N` | Append common parameter names to parameterless endpoints (default off, 10 names). |
+| `--fuzz-params` / `--no-fuzz-params` / `--fuzz-param-limit N` | Append common parameter names to parameterless endpoints (default off, 10 names). |
+| `--fuzz-hosts N` | Hosts to path-fuzz after subdomain enumeration: target, apex and top-ranked discovered subdomains (default `4`). |
 | `--subdomains` / `--no-subdomains` / `--subdomain-brute N` | Passive subdomain enumeration / also resolve the first N brute-force candidates. |
 | `--passive-urls` / `--no-passive-urls` | Mine Wayback, Common Crawl, urlscan and OTX for historic URLs. |
 | `--openapi` / `--no-openapi` | Discover OpenAPI/Swagger documents and expand their operations. |
@@ -629,7 +678,10 @@ standard input. For example: `httpx -silent -l hosts.txt | python -m xoxss --mas
 | `--param-wordlist PATH` / `--param-wordlist-limit N` | Test operator-supplied parameter names on each endpoint (default limit `50`). |
 | `--dom` / `--stored` / `--stored-pages N` | DOM analysis (on) / persisted-payload hunting after POSTs (10 pages). |
 | `--report-reflections` | Also report non-executable reflections and static DOM candidates. |
-| `--check-libs` | JavaScript library vulnerability detection (on). |
+| `--check-libs` / `--no-check-libs` | JavaScript library vulnerability detection (on). |
+| `--cookie-test-limit N` | Maximum cookies probed for cookie XSS (default `10`). |
+| `--sxss-trigger-url URL` | Additional page(s) known to render stored input; checked first during stored tracing (repeatable). |
+| `--stored-alt-session COOKIE_HEADER` | Cookie header for a second identity; stored hits are re-fetched with it to check whether the payload renders cross-session. |
 | `--blind CALLBACK_URL` | Inject out-of-band blind-XSS probes into every injection point. |
 
 ### Analyzers
@@ -661,6 +713,7 @@ standard input. For example: `httpx -silent -l hosts.txt | python -m xoxss --mas
 | `--service-worker` / `--no-service-worker` | Service Worker XSS detection and cache-poisoning analysis (default: on). |
 | `--file-upload` | File upload form discovery. |
 | `--postmessage` | `postMessage` handler analysis (origin validation). |
+| `--extended-analysis` / `--no-extended-analysis` | Extended static surface analysis on the landing page (template injection, HPP, cookie XSS, WASM, web components, clipboard APIs; default: on). |
 
 ### Access-control bypass
 
@@ -699,6 +752,7 @@ bypasses from the checkpoint.
 | Option | Description |
 |---|---|
 | `--interactsh [SERVER]` | Register with an interactsh server (default `oast.pro`) and poll it. |
+| `--interactsh-token TOKEN` | Auth token for a self-hosted interactsh server (or `XOXSS_INTERACTSH_TOKEN`). |
 | `--oob-poll URL` | Poll a JSON/NDJSON collector endpoint for markers. |
 | `--oob-file PATH` | Tail a local JSON-lines/text collector file (needs `--blind` or `--interactsh`). |
 | `--oob-interval S` / `--oob-wait S` | Poll cadence / post-scan grace period for late callbacks. |
@@ -715,12 +769,15 @@ bypasses from the checkpoint.
 | `--screenshot` / `--binary PATH` | Evidence screenshots / explicit browser executable. Browser-confirmed findings always save a screenshot, even without `--screenshot`. |
 | `--no-browser` | HTTP-only mode; sets `--confirm http`. |
 | `--user-agent STRING` | UA override for HTTP and browser sessions. |
+| `--browser-discovery` / `--browser-discovery-pages N` | Visit a bounded sample of crawled pages in the browser and scan same-scope XHR/fetch/navigation URLs (default `10` pages, max `25`). |
+| `--dom-source-probes` | Actively test storage, `window.name` and `postMessage` DOM XSS sources (adds up to four browser reloads per candidate page). |
 
 ### Network, authentication and output
 
 | Option | Description |
 |---|---|
 | `--threads N` / `--concurrency N` | URL workers (default `10`) / parallel requests (default `16`). |
+| `--per-host-concurrency N` | Maximum simultaneous HTTP requests per host (default `4`). |
 | `--timeout S` / `--retries N` | Per-request timeout (default `20`) / retries (default `2`). |
 | `--rate-limit N` | Global requests-per-second cap; `0` is unlimited. |
 | `--proxy URL` / `--insecure` | HTTP(S) proxy / disable TLS verification (authorized targets only). |
@@ -746,6 +803,10 @@ bypasses from the checkpoint.
 | `--log-file PATH` | Write the full human-readable text log to a file. `-o, --output` remains a deprecated alias. |
 | `--report LIST` | `json`, `md`, `html`, `sarif`, `compliance`, `collab`, combinations, `all`, or `none` (default `all`; `all` emits all six formats). |
 | `--report-dir DIR` / `--state-dir DIR` | Report root / checkpoint root (default `.xoxss`). |
+| `--target-report` / `--no-target-report` / `--target-report-dir PATH` | Store every scan artifact in one per-target directory (default: on; root `<state-dir>/target_report`, overridable with `--target-report-dir`). `--no-target-report` restores the flat layout. |
+| `--sarif` | Also write a SARIF report (shorthand for adding `sarif` to `--report`). |
+| `--findings-jsonl PATH` | Append confirmed findings as JSONL to PATH at scan end (full scans; distinct from mass-mode `--jsonl`). |
+| `--revalidate-limit N` | Maximum pending/inconclusive database candidates revalidated per scan (default `10`). |
 | `--env PATH` / `--config PATH` | Custom `.env` file path (auto-discovers `.env`). |
 | `--events-jsonl PATH` | Append versioned JSONL target, discovery, finding, and completion events for automation. |
 | `--no-state` / `--no-resume` | Disable checkpoints / reset and start over. |
@@ -780,6 +841,46 @@ line from piped standard input. Blank lines and lines beginning with `#` are ign
 subfinder -d example.com -silent | httpx -silent | python -m xoxss --mass --jsonl findings.jsonl
 ```
 
+### Interfaces: MCP server, REST API, plugins
+
+XOXSS can run as a service for orchestrators and AI agents; both interfaces share
+the same handlers (`xoxss/interfaces/handlers.py`) as the CLI scan path.
+
+| Option | Description |
+|---|---|
+| `xoxss mcp` / `--mcp` | Run the MCP server over stdio (requires the `[mcp]` extra; works with mcp 1.x and 2.x SDKs). Tools: `scan_url`, `inspect_filter_profile`, `get_findings`. |
+| `xoxss server` / `--serve` | Run the REST API server. |
+| `--api-host HOST` | REST API bind host (default `127.0.0.1`, loopback only). |
+| `--api-port N` | REST API bind port (default `8787`). |
+| `--api-token TOKEN` | Bearer token required on every REST route except `GET /health` (or `XOXSS_API_TOKEN` env var). The server refuses to start without one. |
+| `--plugin PATH` | Load a plugin module (repeatable): `extra_payloads()`, `auth_headers()`, `refresh_auth()`, `analyze_finding(finding)` hooks. Broken plugins warn and are skipped. |
+
+```bash
+# MCP over stdio (e.g. from an MCP client config)
+xoxss mcp
+
+# REST API (terminal 1)
+xoxss server --api-token "$XOXSS_API_TOKEN"
+
+# ... then (terminal 2)
+curl -s -H "Authorization: Bearer $XOXSS_API_TOKEN" http://127.0.0.1:8787/health
+curl -s -X POST http://127.0.0.1:8787/scan \
+  -H "Authorization: Bearer $XOXSS_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url": "https://target.tld/?q=1", "max_payloads": 4, "browser": false}'
+curl -s -H "Authorization: Bearer $XOXSS_API_TOKEN" http://127.0.0.1:8787/jobs/<job_id>
+curl -s -H "Authorization: Bearer $XOXSS_API_TOKEN" \
+  'http://127.0.0.1:8787/findings?state_dir=.xoxss&limit=100'
+```
+
+REST contract: `POST /scan` accepts `{url, max_payloads?, browser?, timeout?}` — the
+URL must be http(s) without userinfo credentials, `max_payloads` is 1–64 and
+`timeout` 1–120 s; invalid bodies get `400`. At most 2 scans run concurrently
+(further submissions get `429`), terminal jobs are retained for polling up to 200
+entries, and request bodies are capped at 1 MB. `GET /findings` reads the local
+candidate database under `state_dir` (must exist; `limit` 1–1000). The API is a
+single-operator interface — run scans in-process, keep it on loopback unless the
+deployment network is trusted.
+
 ### Parameter audit (collector + Gxss)
 
 `--param-audit` is a standalone reconnaissance mode that harvests historic URLs the way
@@ -794,7 +895,8 @@ browser, download payloads, or create a checkpoint.
 | `--param-audit` | Run the harvest and reflection audit, then exit. |
 | `--param-input PATH` | Read seed URLs from a file; skips Wayback harvesting when used alone. |
 | `--param-source {wayback,passive,both,none}` | URL source (default `wayback`, or `none` with `--param-input`). |
-| `--param-subs` / `--param-limit N` | Include subdomains in harvesting (on) / maximum URLs (default `5000`). |
+| `--param-subs` / `--no-param-subs` / `--param-limit N` | Include subdomains in harvesting (on; `--no-param-subs` harvests the exact host only) / maximum URLs (default `5000`). |
+| `--max-param-targets N` | Maximum in-scope endpoints sent to external hidden-parameter tools such as Arjun/x8 (default `100`). |
 | `--param-max-checks N` | Maximum parameter names to probe (default `10000`). |
 | `--param-marker STRING` | Alphanumeric marker prefix (default `XoxssReflect`). |
 | `--param-batch-size N` | Unique markers per GET, form or JSON request (default `100`, maximum `100`). |
@@ -980,6 +1082,39 @@ automatically. The bundled LazyXss list (`xoxss/data/lazyxss.txt`) is enabled by
 default and sampled alongside the curated corpus — disable with `--no-lazy-payloads`;
 see `xoxss/data/LAZYXSS_NOTICE.md` for provenance.
 
+### Seed from captured traffic / API specs
+
+```bash
+# targets + parameters from a HAR file or a raw request copied from Burp/curl
+xoxss --har capture.har --no-browser
+xoxss --request request.txt https://target.tld/
+
+# targets + parameters from an OpenAPI document or Postman collection
+xoxss --openapi-file openapi.json --no-browser
+xoxss --postman collection.json --no-browser
+```
+
+Ingestion only seeds the scan — crawl, scope, budgets and evidence policy apply
+exactly as with positional targets. Files are size-capped (100 MB) before parsing.
+
+### SOAP service from its WSDL
+
+```bash
+# local WSDL: seeds service endpoints + operation/part names, implies --soap
+xoxss --wsdl service.wsdl --no-browser
+
+# running service: <endpoint>?wsdl is fetched in scope automatically
+xoxss https://target.tld/service.asmx --soap --no-browser
+
+# explicit remote WSDL (operator-supplied; declared endpoints stay scope-checked)
+xoxss https://target.tld/service.asmx --wsdl https://target.tld/service.asmx?wsdl --no-browser
+```
+
+WSDL 1.1 operations are enumerated per declared binding (document/literal and RPC,
+SOAP 1.1 and 1.2) and probed with a well-formed envelope carrying the payload in the
+first declared input element. WSDL has no read/write marker, so declared operations
+may change state — run this only where that is acceptable on an authorized target.
+
 ### CI with SARIF
 
 ```yaml
@@ -1032,7 +1167,9 @@ keyboard-accessible lightbox dialog (Escape or a backdrop click closes it). Only
 inside the scanner's screenshot directory are inlined; any other path stays as escaped
 text so a report can never embed arbitrary local files. `--jsonl` is mass-mode output only: one finding object per line,
 appended across runs.
-Full scans can use `--events-jsonl` for live lifecycle and finding events. JSON reports
+Full scans can use `--events-jsonl` for live lifecycle and finding events, append
+confirmed findings as JSONL with `--findings-jsonl PATH`, and add SARIF to any
+`--report` selection with the `--sarif` shorthand. JSON reports
 include verification availability and coverage notes for request failures and truncated
 responses, so an empty finding list is easier to interpret.
 
@@ -1189,11 +1326,13 @@ cp .env.example .env
 | `SECURITYTRAILS_API_KEY` | Recon | SecurityTrails API key for passive subdomain enumeration. |
 | `SHODAN_API_KEY` | Recon | Shodan API key for host and service intelligence. |
 | `GITHUB_TOKEN` | Recon | GitHub token for searching code leaks and public endpoints. |
-| `INTERACTSH_SERVER` / `INTERACTSH_TOKEN` | OOB / Blind | Custom interactsh domain (default `oast.pro`) and auth token. |
+| `INTERACTSH_SERVER` / `XOXSS_INTERACTSH_TOKEN` | OOB / Blind | Custom interactsh domain (default `oast.pro`) and auth token (also `--interactsh-token`). |
+| `XOXSS_API_TOKEN` | REST API | Bearer token for `xoxss server` (or `--api-token`); the API refuses to start without one. |
 | `XOXSS_OOB_POLL` / `XOXSS_OOB_KEY` | OOB / Blind | Collector polling endpoint (XSS Hunter, Burp bridge) and auth header. |
 | `XOXSS_CHROMIUM` / `CHROME_BIN` | Browser | Explicit path to Chrome or Chromium executable. |
 | `XOXSS_AST_BACKEND` | Parser | AST parser backend: `auto` (tree-sitter CST with fallback) or `regex`. |
 | `XOXSS_TMPDIR` | Cache | Root directory for temporary remote payload cache. |
+| `XOXSS_SECLIST_DIR` / `XOXSS_WORDLIST_DIR` | Discovery | Explicit SecLists directory for path fuzzing (auto-detected in the usual locations when unset). |
 | `HTTP_PROXY` / `HTTPS_PROXY` | Network | Proxy URLs applied when `--proxy` is not explicitly passed. |
 | `NO_COLOR` | Console | Set to `1` to disable ANSI colors in terminal logs. |
 
@@ -1227,6 +1366,11 @@ flowchart LR
     SCAN --> BROWSER
     SCAN --> BUDGET["budget ledger<br/>per-wire charges, leases, deadline"]
     BUDGET --> CORE
+    SCAN --> VERIFIER["verifier/ package<br/>canary prober, placement, JS sink analysis"]
+    SCAN --> INGEST["ingestion/<br/>HAR, raw request, OpenAPI, Postman, WSDL"]
+    INGEST --> COMPAT["compat.py<br/>orjson/lxml/selectolax/pydantic capability gates"]
+    SCAN --> INTERFACES["interfaces/<br/>MCP server, REST API, validation"]
+    SCAN --> PLUGINS["plugins.py<br/>--plugin hooks"]
 ```
 
 The parameter-audit batching path is shared by GET query parameters, URL-encoded form
@@ -1253,7 +1397,24 @@ xoxss/
   scanner.py              scan coordinator and target orchestrator (facade over scan/ mixins)
   app.py                  CLI application layer (profiles, mode dispatch, entry point, findings inspector)
   cli_parser.py           CLI parser construction
+  compat.py               optional-backend capability detection (orjson/lxml/selectolax/pydantic/httpx) with stdlib fallbacks
+  models.py               spec enums (AttackClass/EvidenceGrade/InjectionLocation) and FilterProfile
+  transport.py            HttpEngine adapter with verified capability flags
+  injector.py             structured injection: FUZZ markers, JSON paths, GraphQL bodies, SOAP envelopes, multipart
+  plugins.py              --plugin hooks (extra_payloads/auth_headers/refresh_auth/analyze_finding)
   py.typed                PEP 561 marker for inline type information
+  ingestion/
+    har.py                HAR + raw-request parsing (size-capped, streaming)
+    spec_import.py        OpenAPI/Swagger + Postman collection import
+    wsdl.py               WSDL 1.1 SOAP operation enumeration (document/literal + RPC)
+  interfaces/
+    handlers.py           shared scan_url/inspect_filter_profile/get_findings (CLI, MCP, REST)
+    mcp_server.py         MCP server over stdio (dual mcp 1.x/2.x SDK adapter)
+    api_server.py         loopback REST API (mandatory bearer token, bounded jobs)
+    validation.py         scan-request validation (pydantic when installed, manual fallback otherwise)
+  verifier/
+    prober.py             canary parameter prober over the char matrix
+    ast_analyzer.py       raw-text placement classification + tree-sitter JS sink analysis (regex fallback)
   core/
     config.py             typed ScanConfig schema and presets
     finding.py            Finding model, confidence grading, dedupe identity, ScanStats
@@ -1374,6 +1535,9 @@ tests/
   test_finding_db.py      candidate DB lifecycle, transitions, PoC records, persistence
   test_poc.py             PoC gating, fresh-marker validation, revalidation
   test_target_report.py   per-target report directory layout end-to-end
+  test_phase4_interfaces.py MCP/REST interface + plugin integration (loopback)
+  test_phase6_e2e.py      end-to-end loopback cases (GraphQL/SOAP/ingestion delivery)
+  test_phase7_modernization_gaps.py compat backends, WSDL enumeration, REST validation/job bounds
 benchmarks/
   cases.json              machine-readable benchmark corpus
   ground_truth.json       expected outcomes per case (validated by the runner)
@@ -1418,18 +1582,18 @@ from xoxss.utils.console import Console
 
 # Programmatic scanning with typed ScanConfig
 config = ScanConfig(
-    url="https://target.tld/?q=1",
+    target="https://target.tld/?q=1",
     no_browser=True,
     no_state=True,
-    no_remote_payloads=True,
+    remote_payloads=False,
     report="none",
     quiet=True,
 )
-scanner = XSSScanner("https://target.tld/?q=1", config, Console(quiet=True))
+scanner = XSSScanner(config.target, config, Console(quiet=True))
 findings = asyncio.run(scanner.run())
 
 for finding in findings:
-    print(f"[{finding.confidence}] {finding.title} -> {finding.poc_url}")
+    print(f"[{finding.confidence}] {finding.kind} -> {finding.poc_url}")
 ```
 
 You can also parse existing CLI argument flags dynamically using `build_parser()`:
@@ -1496,10 +1660,11 @@ probe.
 - **Use mass mode for volume.** It skips crawl, browser, checkpoint and report
   overhead and streams JSONL.
 
-A synthetic local benchmark (40 URLs, one parameter, one payload, 16-way concurrency)
-measured the full scanner at **1.83 s** vs mass mode at **1.34 s** (~`1.37×`). Not a
-general performance promise: it depends on how much discovery and confirmation the
-full scan performs.
+On loopback fixtures the full scan's wall time is dominated by discovery and browser
+confirmation, while mass mode skips both — at volume, mass mode is the faster triage
+path, and the full scan spends its time where the evidence is. Measure on your own
+authorized targets (for example with `--profile-run`) before tuning budgets; absolute
+numbers depend on target latency, WAF behavior and how much confirmation a scan earns.
 
 Remote payload lists are cached for 24 hours in the system temp directory
 (`xoxss-payload-cache`, at most 2 MB), so repeated short scans do not re-download
@@ -1516,13 +1681,16 @@ clipboard paste, DOM clobbering, CSP JSONP gadgets, prototype pollution, API→D
 delayed and framework rendering, stored XSS (including print-view and blind-OOB
 callback cases), file-upload SVG, authenticated routes, a self-linking
 duplicate-discovery endpoint and a per-case-capped multi-parameter endpoint, plus
-13 negative controls (HTML-escaped,
+14 expected-clean cases (13 `negative`-class controls — HTML-escaped,
 comment/textarea-inert, JSON-escaped JS string, safe `textContent` sink, sanitized
-DOM, volatile-timestamp/random-id/personalized template noise, inert JSON echo,
-static tokens). Every case has a ground-truth entry in `benchmarks/ground_truth.json`
+DOM including an origin-checked postMessage control,
+volatile-timestamp/random-id/personalized template noise, static tokens — and the
+benign `reflected-json` echo). Every case has a ground-truth entry in `benchmarks/ground_truth.json`
 (expected outcome, vulnerable/not-vulnerable classification, rationale); the runner
 validates the manifest against the corpus before running and refuses to start on a
-mismatch. Run it from a clean checkout:
+mismatch. Most recent full Playwright run on this tree: **41/41 passed**
+(TP=27, FP=0, FN=0, TN=14; precision/recall/specificity 1.0) with 2,532 HTTP
+requests. Run it from a clean checkout:
 
 ```bash
 python benchmarks/run_benchmark.py                       # Playwright + HTTP cases
@@ -1565,6 +1733,8 @@ avoids stale checkpoints while iterating.
 | Empty JSONL in mass mode | Reflected value escaped or written via `textContent`. | Confirm raw-HTML reflection; use the full scanner for DOM-only cases. |
 | Prototype pollution silent | No browser, or the page does not parse the probe. | Run with a browser backend; probes need the page's own merge/parser to accept `__proto__`. |
 | Docker cannot launch a browser | Image is HTTP-only by design. | `--no-browser`, or verify outside the container. |
+| REST API returns `401` | Missing or wrong bearer token. | Start with `--api-token`/`XOXSS_API_TOKEN`; send `Authorization: Bearer <token>` (only `GET /health` is unauthenticated). |
+| `xoxss mcp` fails to start | The `[mcp]` extra is not installed. | `pip install ".[mcp]"` (the Docker image already includes it). |
 
 ## Development
 
@@ -1589,6 +1759,11 @@ python benchmarks/run_benchmark.py          # Full suite with Playwright browser
 python -m xoxss --list-findings             # inspect the candidate DB (lifecycle + PoC state)
 ```
 
+Verification status of this tree (most recent local runs; CI re-checks on every push):
+full suite **901 tests passing** against loopback fixtures only, coverage **71%**
+against the `fail_under = 66` gate in `pyproject.toml`, ruff and pyright clean, and
+the coverage benchmark at **41/41** (see [Coverage benchmark](#coverage-benchmark)).
+
 Scan artifacts land in per-target directories
 (`<state-dir>/target_report/<target-slug>/`: reports, `state/` checkpoint,
 `temp/findings.db`, `evidence/`, `screenshots/`); pass `--no-target-report`
@@ -1597,8 +1772,9 @@ to restore the flat `<state-dir>/` + `<report-dir>/` layout in tests/tools.
 The benchmark corpus in `benchmarks/` covers reflection scoring, context classification,
 sanitizer bypasses, DOM source-to-sink taint tracking, and false-positive suppression
 against local loopback fixtures. `pyrightconfig.json` configures the static type checker
-for Python 3.9+ compatibility. CI runs Pyright, Ruff linting, and benchmark verification
-on all supported Python versions (3.9 through 3.14).
+for Python 3.9+ compatibility. CI runs the test suite with coverage plus Pyright and
+Ruff on Python 3.9–3.14, the HTTP-only benchmark on every matrix job, and the full
+browser benchmark in a dedicated job.
 
 See [`benchmarks/README.md`](benchmarks/README.md) for details on benchmark cases.
 
@@ -1644,6 +1820,10 @@ stealth-only features, no destructive defaults, no unconfirmed finding promoted 
   `xoxss/analysis/` and `xoxss/oob/`; their results are structured
   vulnerability objects rather than `Finding`s, so they are not yet merged
   into the default scan pipeline.
+- **SOAP/WSDL probing is WSDL 1.1 only** and enumerates every declared operation:
+  WSDL has no read/write marker, so probed operations may change server state. Use
+  only on authorized targets where that is acceptable. GraphQL `mutation` vectors
+  are likewise never delivered automatically.
 - **Mass mode is triage, not confirmation**, and **no WAF evasion is guaranteed**.
 - **No distributed scanning** (concurrency is per-process) and **no interception
   proxy**; use separate state/report dirs for scale, and `--proxy` with an external
@@ -1679,7 +1859,9 @@ stealth-only features, no destructive defaults, no unconfirmed finding promoted 
   parameter-harvest workflow. See `xoxss/data/LAZYXSS_NOTICE.md` for provenance.
 - [interactsh](https://github.com/projectdiscovery/interactsh) for the out-of-band
   interaction protocol implemented by the native client.
-- The maintainers of aiohttp, BeautifulSoup, Selenium and Playwright.
+- The maintainers of aiohttp, BeautifulSoup, Selenium and Playwright, and of the
+  optional `[fast]` backends (orjson, lxml, selectolax, pydantic) and the MCP
+  Python SDK (the `[mcp]` extra).
 
 ## License
 
