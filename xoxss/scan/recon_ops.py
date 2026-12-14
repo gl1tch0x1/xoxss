@@ -454,9 +454,17 @@ class ReconMixin:
                 self._mined_params.setdefault(item.url, []).append(item.name)
                 separator = "&" if "?" in item.url else "?"
                 mined_urls.append(f"{item.url}{separator}{item.name}=1")
-            self.console.ok(
-                f"Parameter mining complete: {len(discovered)} parameter(s) discovered"
-            )
+            if discovered:
+                self.console.ok(
+                    f"Parameter mining complete: {len(discovered)} parameter(s) discovered"
+                )
+            else:
+                # A zero result is the common case (no unknown parameter
+                # reflects) and must not render as a green completion.
+                self.console.dim(
+                    f"Parameter mining: 0 parameter(s) discovered "
+                    f"(probed {len(names)} name(s) on {len(mine_targets)} endpoint(s))"
+                )
             return mined_urls
         except asyncio.CancelledError:
             raise

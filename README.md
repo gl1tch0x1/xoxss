@@ -1418,7 +1418,7 @@ xoxss/ (161 modules)
   auto/ tools/ utils/ god_mode.py replay.py doctor.py
                         autonomous mode, external-tool adapters, console/helpers
   data/                 LazyXss payload pack, path wordlist
-tests/ (75 files, 922 tests)   unit + loopback integration suites
+tests/ (75 files, 923 tests)   unit + loopback integration suites
 benchmarks/             41-case corpus + ground truth + loopback fixture + runner
 ```
 
@@ -1653,7 +1653,7 @@ python -m xoxss --list-findings             # inspect the candidate DB (lifecycl
 ```
 
 Verification status of this tree (most recent local runs; CI re-checks on every push):
-full suite **922 tests passing** against loopback fixtures only, coverage **71%**
+full suite **923 tests passing** against loopback fixtures only, coverage **71%**
 against the `fail_under = 66` gate in `pyproject.toml`, ruff and pyright clean, and
 the coverage benchmark at **41/41** (see [Coverage benchmark](#coverage-benchmark)).
 

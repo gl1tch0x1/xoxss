@@ -9,8 +9,12 @@ uses a compact human format instead of unbounded ``MM:SS``.
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any, ClassVar
+
 import pytest
 
+from xoxss.core.config import ScanConfig
 from xoxss.scanner import XSSScanner
 from xoxss.utils.console import Console, strip_ansi
 from xoxss.utils.helpers import fmt_elapsed_compact
@@ -68,6 +72,57 @@ def test_dim_level_visible_unless_quiet(capsys: pytest.CaptureFixture) -> None:
     quiet.dim("should not appear")
     quiet.flush_repeats()
     assert "should not appear" not in capsys.readouterr().out
+
+
+class _FakeMiner:
+    """ParameterMiner stand-in returning a scripted discovery list."""
+
+    results: ClassVar[list] = []
+
+    def __init__(self, http: object, console: object, **kwargs: object) -> None:
+        pass
+
+    async def mine(self, targets: list, names: list) -> list:
+        return list(self.results)
+
+
+def _mine_scanner(tmp_path: Any) -> XSSScanner:
+    config = ScanConfig(
+        target="https://target.test/",
+        mine_params=True,
+        no_browser=True,
+        no_state=True,
+        remote_payloads=False,
+        timeout=3,
+        state_dir=str(tmp_path / "state"),
+        report_dir=str(tmp_path / "reports"),
+    )
+    return XSSScanner(config.target, config, Console(log_file=None))
+
+
+def test_parameter_mining_zero_result_is_dim_not_ok(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from types import SimpleNamespace
+
+    from xoxss.scan import recon_ops
+
+    _FakeMiner.results = []
+    monkeypatch.setattr(recon_ops, "ParameterMiner", _FakeMiner)
+    scanner = _mine_scanner(tmp_path)
+    assert asyncio.run(scanner._recon_mine()) == []
+    out = strip_ansi(capsys.readouterr().out)
+    assert "[+] Parameter mining complete: 0" not in out
+    assert "Parameter mining: 0 parameter(s) discovered" in out
+    assert "probed" in out
+
+    found = SimpleNamespace(
+        url="https://target.test/", name="id", to_dict=lambda: {"name": "id"}
+    )
+    _FakeMiner.results = [found]
+    assert asyncio.run(scanner._recon_mine()) == ["https://target.test/?id=1"]
+    out = strip_ansi(capsys.readouterr().out)
+    assert "[+] Parameter mining complete: 1 parameter(s) discovered" in out
 
 
 def test_fmt_elapsed_compact() -> None:
