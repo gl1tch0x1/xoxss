@@ -604,6 +604,38 @@ class BrowserEngine:
             return ""
 
 
+def _install_driver_future_filter(loop: asyncio.AbstractEventLoop) -> None:
+    """Swallow Playwright driver-closed future noise during teardown.
+
+    When a scan is cancelled, Playwright's internal protocol futures fail
+    with "Connection closed while reading from the driver" and asyncio
+    reports them as "Future exception was never retrieved" when they are
+    GC'd — after the scan has already shut down cleanly.  Filter exactly
+    that signature (delegating everything else to the previous handler)
+    so cancellation stays quiet.  Installed once per event loop.
+    """
+    if getattr(loop, "_xoxss_driver_filter_installed", False):
+        return
+    previous = loop.get_exception_handler()
+
+    def _handler(lp: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+        exc = context.get("exception")
+        message = str((exc if exc is not None else "") or context.get("message") or "")
+        if "Connection closed while reading from the driver" in message:
+            _LOGGER.debug("suppressed playwright driver-closed future: %s", context.get("message"))
+            return
+        if previous is not None:
+            previous(lp, context)
+        else:
+            lp.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+    try:
+        loop._xoxss_driver_filter_installed = True  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - exotic loop implementations
+        pass
+
+
 class PlaywrightEngine:
     """
     Optional Playwright backend (Chromium) with the same surface as BrowserEngine.
@@ -643,6 +675,7 @@ class PlaywrightEngine:
         self.page: Any = None
         self.navigation_count = 0
         self._dialogs: List[str] = []
+        self._dialog_tasks: set = set()
         self._page_handler: Any = None
         self.observed_requests: List[str] = []
         self.observed_request_details: List[Dict[str, str]] = []
@@ -661,6 +694,31 @@ class PlaywrightEngine:
             raise
         except Exception as exc:
             _LOGGER.debug("could not dismiss dialog: %s", exc)
+
+    def _start_dialog_task(self, dialog: Any) -> None:
+        """Run the dialog handler as a tracked task with a consumed exception.
+
+        A bare ``asyncio.create_task`` here lost failures to the loop's
+        "exception was never retrieved" reporter during cancellation
+        teardown.  The done-callback always retrieves the exception
+        (debug-logged) and untracks the task; :meth:`stop` also gathers
+        any still-pending dialog tasks before closing the context.
+        """
+        try:
+            task = asyncio.create_task(self._on_dialog(dialog))
+        except RuntimeError:
+            return  # loop already closing (teardown race)
+        self._dialog_tasks.add(task)
+
+        def _done(done: "asyncio.Task[Any]", _self: Any = self) -> None:
+            _self._dialog_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                _LOGGER.debug("playwright dialog handler failed: %s", exc)
+
+        task.add_done_callback(_done)
 
     def _on_request(self, request: Any) -> None:
         """Keep a bounded list of app navigation and API request URLs."""
@@ -766,7 +824,7 @@ class PlaywrightEngine:
             await self._context.add_init_script("window.__xoxss_pw = true;\n" + HOOK_JS)
             self.page = await self._context.new_page()
             self.page.set_default_timeout(self.page_timeout * 1000)
-            self.page.on("dialog", lambda dialog: asyncio.create_task(self._on_dialog(dialog)))
+            self.page.on("dialog", self._start_dialog_task)
             self.page.on("request", self._on_request)
         except asyncio.CancelledError:
             raise
@@ -833,6 +891,17 @@ class PlaywrightEngine:
             self.console.warn(hint)
 
     async def stop(self) -> None:
+        try:
+            _install_driver_future_filter(asyncio.get_running_loop())
+        except RuntimeError:  # pragma: no cover - stop outside a running loop
+            pass
+        if self._dialog_tasks:
+            try:
+                await asyncio.gather(*list(self._dialog_tasks), return_exceptions=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - defensive
+                _LOGGER.debug("playwright dialog tasks did not settle: %s", exc)
         for resource in (self._context, self._browser):
             try:
                 if resource is not None:

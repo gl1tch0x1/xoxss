@@ -577,7 +577,7 @@ def _run_auto_mode(args: argparse.Namespace, console: Console) -> int:
         console.start_status()
         code, _actionable = asyncio.run(run_auto(args, console))
     except KeyboardInterrupt:
-        console.warn("Interrupted - checkpoints were saved")
+        console.dim("Interrupted - checkpoint saved; rerun the same command to resume")
         code = 130
     except Exception as exc:
         console.error(f"Fatal error: {exc}")
@@ -616,7 +616,7 @@ def _run_full_scan(args: argparse.Namespace, console: Console) -> int:
         if meets_fail_threshold(findings, args.fail_on):
             code = 2
     except KeyboardInterrupt:
-        console.warn("Interrupted - checkpoints were saved")
+        console.dim("Interrupted - checkpoint saved; rerun the same command to resume")
         code = 130
     except Exception as exc:
         console.error(f"Fatal error: {exc}")
