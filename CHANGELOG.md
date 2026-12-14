@@ -7,7 +7,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Added
+- **Multi-occurrence reflection analysis (aggressive).** `analyze_reflection` now classifies up to six occurrences of the marker and prefers an executable one over an inert first hit (e.g. value escaped into a hidden field but raw in the body). When no occurrence is executable, the first occurrence's verdict is returned unchanged, so single-hit semantics and all evidence gates are preserved.
+- **God-mode evasion pass.** `--god` now runs the bounded deterministic evasion pass (`--auto-evasion-limit`, default 48) after the fixed corpus, previously `--auto`-only. Every variant still requires executable reflection (and browser execution when available) to count.
+
 ### Changed
+- **Efficiency/smoothness.** (1) `--help`/`--version` render through the light parser module without importing the scanner stack (~2.0 s → ~0.7 s; output byte-identical), and the console script now enters via `xoxss.__main__:main`. (2) BeautifulSoup imports lazily on first parse and prefers the `lxml` backend when installed (capability-gated, `html.parser` fallback). (3) Crawler page-surface extraction (links, script inventory, SPA routes, endpoint mining) runs in `asyncio.to_thread` so CPU-bound parsing no longer stalls the event loop. (4) aiohttp connector limits scale with configured concurrency (`limit = max(100, 2×concurrency)`, per-host `max(8, 4×per-host)`) instead of a fixed 100-socket ceiling that throttled high-concurrency scans. (5) `USER_AGENT` moved to stdlib-only `core/config.py` (re-exported from `core/http`). No checkpoint/report/DB formats change; resume compatibility is preserved.
 - **Minimal professional console (v3 design).** Default CLI output is now sparse and professional: a clean wordmark header (name, version, authorized-use line, hairline rule) replaces the block-letter art; section headers are numbered phase lines (`01  RECON & WAF FINGERPRINT .......`); routine `info` chatter is verbose-only (warnings, phase completions, and important lines always show); the operation briefing collapses from a boxed panel to two plain lines; confirmed findings render as a compact three-line block (severity line, inline payload, evidence/PoC line) with the full block reserved for `--verbose`; the live status line and scan summary collapse to single-line footers (`N confirmed · M leads · R req · rate/s · elapsed` + progress bar). No data or behavior changes — full detail remains in JSON reports and verbose mode.
 
 ### Added

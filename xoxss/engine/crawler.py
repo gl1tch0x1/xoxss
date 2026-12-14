@@ -301,8 +301,7 @@ class CrawlerMixin:
         # Imported from the owning modules directly (the scanner re-exports
         # several of these names, but depending on that namespace broke when
         # F401 cleanup dropped the scanner's own unused imports).
-        from xoxss.detection.dom_static import HAS_HTML_PARSER, extract_scripts
-        from xoxss.recon.jsintel import extract_attr_urls, extract_html_parameters
+        from xoxss.detection.dom_static import HAS_HTML_PARSER
         from xoxss.scan.injection import check_vulnerable_libs, extract_endpoints_from_text
 
         try:
@@ -325,17 +324,19 @@ class CrawlerMixin:
             links.append(urljoin(url, location))
         is_html = "html" in content_type or text.lstrip().startswith("<")
         if is_html and HAS_HTML_PARSER:
-            links.extend(self._links_from_html(text, url))
-            if _has_recon and extract_attr_urls is not None:
-                links.extend(extract_attr_urls(text, url))
-            if _has_recon and extract_html_parameters is not None:
+            # HTML/JS parsing is CPU-bound pure-Python work; run it off the
+            # event loop so one large page cannot stall every other worker.
+            page_links, mined_params, scripts = await asyncio.to_thread(
+                self._extract_page_surface, text, url, _has_recon
+            )
+            links.extend(page_links)
+            if mined_params:
                 discovered = self._mined_params.setdefault(url, [])
-                for name in extract_html_parameters(text):
+                for name in mined_params:
                     if name not in discovered:
                         discovered.append(name)
 
             # Check script tags for vulnerable libraries
-            scripts = extract_scripts(url, text)
             if getattr(self.args, "check_libs", True):
                 for script in scripts:
                     if not script.inline:
@@ -349,14 +350,10 @@ class CrawlerMixin:
 
             links.extend(await self._endpoints_from_scripts(scripts, url))
         else:
-            links.extend(extract_endpoints_from_text(text, url))
+            links.extend(await asyncio.to_thread(extract_endpoints_from_text, text, url))
 
         try:
-            from xoxss.crawler.spa import SPACrawler
-
-            spa = SPACrawler()
-            for route in spa.discover_routes(text, html_content=text if is_html else ""):
-                route_url = urljoin(url, route.path)
+            for route_url in await asyncio.to_thread(self._spa_routes, text, url, is_html):
                 if self.scope.in_scope(route_url):
                     links.append(route_url)
         except Exception:
@@ -371,6 +368,40 @@ class CrawlerMixin:
             self._record_endpoint(link, "crawl")
         self.console.debug(f"Crawled {truncate(url, 120)} (depth {depth})")
         return links
+
+    def _extract_page_surface(
+        self, text: str, url: str, with_recon: bool
+    ) -> Tuple[List[str], List[str], List[Any]]:
+        """CPU-bound page surface extraction (run via ``asyncio.to_thread``).
+
+        Pure function of the page text: link harvesting, recon attribute/param
+        mining and script inventory.  No scanner state is touched, so it is
+        safe on a worker thread; callers merge results on the event loop.
+        """
+        from xoxss.detection.dom_static import extract_scripts
+        from xoxss.recon.jsintel import extract_attr_urls, extract_html_parameters
+
+        links = self._links_from_html(text, url)
+        params: List[str] = []
+        if with_recon and extract_attr_urls is not None:
+            links.extend(extract_attr_urls(text, url))
+        if with_recon and extract_html_parameters is not None:
+            params = list(extract_html_parameters(text))
+        scripts = extract_scripts(url, text)
+        return links, params, scripts
+
+    def _spa_routes(self, text: str, url: str, is_html: bool) -> List[str]:
+        """SPA route URLs found in ``text`` (thread-safe; filtered by caller)."""
+        try:
+            from xoxss.crawler.spa import SPACrawler
+
+            spa = SPACrawler()
+            return [
+                urljoin(url, route.path)
+                for route in spa.discover_routes(text, html_content=text if is_html else "")
+            ]
+        except Exception:
+            return []
 
     def _links_from_html(self, html_text: str, page_url: str) -> List[str]:
         """Extract navigable URLs, preferring the selectolax fast path."""

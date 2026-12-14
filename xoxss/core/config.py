@@ -11,6 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
+#: Default User-Agent for HTTP probes.  Lives here (a stdlib-only module) so
+#: lightweight entry points such as ``--help``/``--version`` rendering never
+#: need to import the aiohttp-backed transport just for this string.
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
 
 def load_dotenv(
     custom_path: Optional[str | Path] = None,

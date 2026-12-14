@@ -6,31 +6,60 @@ unit-testable without importing the full scan coordinator.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin
 
 from xoxss.compat import SELECTOLAX_AVAILABLE, html_scripts
 from xoxss.scan.injection import FormField, default_field_value
 
-try:  # required for HTML parsing; callers degrade when unavailable
-    from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 
+def _spec_available(name: str) -> bool:
     try:
-        from bs4 import XMLParsedAsHTMLWarning
-    except ImportError:  # pragma: no cover - older BeautifulSoup
-        XMLParsedAsHTMLWarning = None
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):  # pragma: no cover - broken installs
+        return False
 
-    HAS_BS4 = True
-    warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
-    if XMLParsedAsHTMLWarning is not None:
-        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-    warnings.filterwarnings("ignore", module=r"bs4(\..*)?")
-except Exception:  # pragma: no cover - dependency-free installations
-    BeautifulSoup = None  # type: ignore
-    HAS_BS4 = False
+
+#: Capability flag without paying the bs4 import cost at module load: the
+#: parser itself is imported lazily on first use (see :func:`_load_bs4`), so
+#: HTTP-only scans that never parse HTML don't pay ~0.5 s of import time.
+HAS_BS4 = _spec_available("bs4")
+
+#: Preferred BeautifulSoup backend.  ``lxml`` is several times faster than the
+#: pure-Python ``html.parser`` on large pages; fall back when it is absent (or
+#: when bs4 cannot use it at runtime, handled in :func:`_soup`).
+_BS4_PARSER = "lxml" if _spec_available("lxml") else "html.parser"
+
+_BeautifulSoup: Optional[Any] = None
+_bs4_loaded = False
+
+
+def _load_bs4() -> Optional[Any]:
+    """Import BeautifulSoup on first use and normalize its warnings once."""
+    global _BeautifulSoup, _bs4_loaded
+    if _bs4_loaded:
+        return _BeautifulSoup
+    _bs4_loaded = True
+    try:
+        from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
+
+        try:
+            from bs4 import XMLParsedAsHTMLWarning
+        except ImportError:  # pragma: no cover - older BeautifulSoup
+            XMLParsedAsHTMLWarning = None
+
+        warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+        if XMLParsedAsHTMLWarning is not None:
+            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        warnings.filterwarnings("ignore", module=r"bs4(\..*)?")
+        _BeautifulSoup = BeautifulSoup
+    except Exception:  # pragma: no cover - dependency-free installations
+        _BeautifulSoup = None
+    return _BeautifulSoup
 
 #: Any parser capable of the script/link harvesting in this module.
 HAS_HTML_PARSER = HAS_BS4 or SELECTOLAX_AVAILABLE
@@ -94,13 +123,26 @@ class DomScript:
     inline: bool = True
 
 
+def _soup_parser() -> str:
+    """Name of the BeautifulSoup backend in use (diagnostics/tests)."""
+    return _BS4_PARSER
+
+
 def _soup(html_text: str) -> Any:
     """Parse HTML, raising a clear error when BeautifulSoup is unavailable."""
-    if BeautifulSoup is None:
+    soup_class = _load_bs4()
+    if soup_class is None:
         raise RuntimeError("beautifulsoup4 is required: pip install -r requirements.txt")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return BeautifulSoup(html_text, "html.parser")
+        try:
+            return soup_class(html_text, _BS4_PARSER)
+        except Exception:
+            if _BS4_PARSER == "html.parser":
+                raise
+            # lxml spec-present but unusable in this bs4 build: same trees,
+            # just slower — degrade instead of failing the parse.
+            return soup_class(html_text, "html.parser")
 
 
 def extract_scripts(base_url: str, html_text: str) -> List[DomScript]:

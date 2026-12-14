@@ -38,14 +38,10 @@ if TYPE_CHECKING:  # pragma: no cover - optional runtime dependency
     from aiohttp import ClientResponse, ClientSession
 
 from xoxss.core.cache import CacheBackend, create_cache
+from xoxss.core.config import USER_AGENT
 from xoxss.utils.helpers import truncate
 
 _LOGGER = logging.getLogger(__name__)
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
 
 # Credentials must never follow a redirect or a recon-discovered host.  The
 # engine pins these to the configured credential origin and strips them from
@@ -219,6 +215,12 @@ class HttpEngine:
         self.limiter = RateLimiter(rate)
         self.semaphore = asyncio.Semaphore(max(1, concurrency))
         self.per_host_concurrency = max(1, int(per_host_concurrency))
+        # aiohttp connector ceilings must never undercut the logical
+        # semaphores above (a fixed total limit silently throttled
+        # high-concurrency scans at 100 sockets).  Headroom factors leave
+        # room for redirects/retries holding connections mid-flight.
+        self._connector_limit = max(100, int(concurrency) * 2)
+        self._connector_limit_per_host = max(8, self.per_host_concurrency * 4)
         self._host_semaphores: Dict[str, asyncio.Semaphore] = {}
         self.session: Optional["ClientSession"] = None
         self._cache: Dict[str, Tuple[float, HttpResponse]] = {}
@@ -284,7 +286,8 @@ class HttpEngine:
                 pass
         connector = aiohttp.TCPConnector(
             resolver=resolver,
-            limit=100,
+            limit=self._connector_limit,
+            limit_per_host=self._connector_limit_per_host,
             ttl_dns_cache=300,
             ssl=not self.insecure,
             enable_cleanup_closed=True,

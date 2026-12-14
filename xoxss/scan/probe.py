@@ -393,7 +393,7 @@ class ProbeMixin:
         Optional[Finding],
         Optional[Tuple[str, str, ReflectionInfo, str, Optional[HttpResponse]]],
     ]:
-        """Mutate the strongest reflected payload and retry it (``--auto`` only).
+        """Mutate the strongest reflected payload and retry it (``--auto``/``--god``).
 
         The corpus proves the point reflects; the mutation engine then tries
         the encodings, wrappers and breakouts a fixed list cannot enumerate.
@@ -730,9 +730,14 @@ class ProbeMixin:
             continue
 
         # -- auto evasion --------------------------------------------------------
-        # ``--auto`` keeps going after the fixed corpus: mutate the strongest
-        # reflected payload with the deterministic evasion engine and retry.
-        if getattr(self.args, "auto", False) and not self._stop.is_set():
+        # ``--auto`` (and the ``--god`` aggressive preset) keep going after the
+        # fixed corpus: mutate the strongest reflected payload with the
+        # deterministic evasion engine and retry.  The pass is bounded
+        # (auto_evasion_limit) and every variant still needs executable
+        # reflection (and browser execution when available) to count.
+        if (
+            getattr(self.args, "auto", False) or getattr(self.args, "god", False)
+        ) and not self._stop.is_set():
             evasion_finding, evasion_best = await self._auto_evasion_pass(
                 point, info, best_unconfirmed, location
             )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 try:
     from xoxss.detection.reflection import score_reflection
@@ -75,8 +75,9 @@ def _detailed_context(body: str, index: int, token: str, context: str) -> Tuple[
         from xoxss.detection.context import ContextDetector
 
         before = body[:index]
-        script_open = before.lower().rfind("<script")
-        if script_open > before.lower().rfind("</script"):
+        before_lower = before.lower()
+        script_open = before_lower.rfind("<script")
+        if script_open > before_lower.rfind("</script"):
             tail = before[script_open:]
             if ">" in tail:
                 tail = tail[tail.rfind(">") + 1 :]
@@ -101,16 +102,66 @@ def analyze_reflection(
     offset after the marker count.  Reflections inside ``<textarea>``/HTML
     comments are inert unless the payload itself closes the region, and
     entity-encoded output (``&lt;``) is never treated as executable.
-    """
-    info = ReflectionInfo()
-    if not body:
-        return info
-    index = body.find(token)
-    if index < 0:
-        index = body.lower().find(token.lower())
-        if index < 0:
-            return info
 
+    When the marker occurs several times, each occurrence (up to six) is
+    classified and an executable occurrence wins over an inert one; if none
+    is executable the first occurrence's verdict is returned.
+    """
+    if not body:
+        return ReflectionInfo()
+    occurrences = _find_occurrences(body, token)
+    if not occurrences:
+        return ReflectionInfo()
+    # A page may echo the value in several places with different escaping —
+    # escaped into a hidden field but raw in the body, say.  Classifying only
+    # the first occurrence missed the exploitable one, so every occurrence
+    # (bounded) is analyzed and an executable one wins.  When none is
+    # executable the first occurrence's verdict is returned, preserving the
+    # historical single-hit semantics exactly.
+    first: Optional[ReflectionInfo] = None
+    for position, index in enumerate(occurrences[:6]):
+        candidate = _analyze_reflection_at(body, token, sent_payload, index, content_type)
+        if first is None:
+            first = candidate
+        if candidate.executable:
+            if position:
+                candidate.detail += f", occurrence={position + 1}"
+            return candidate
+    assert first is not None  # occurrences is non-empty here
+    return first
+
+
+def _find_occurrences(body: str, token: str) -> List[int]:
+    """Start offsets of ``token`` in ``body`` (case-insensitive fallback)."""
+    if not token:
+        return [0]
+    found: List[int] = []
+    start = 0
+    while len(found) < 6:
+        index = body.find(token, start)
+        if index < 0:
+            break
+        found.append(index)
+        start = index + 1
+    if found:
+        return found
+    lowered_body = body.lower()
+    lowered_token = token.lower()
+    start = 0
+    while len(found) < 6:
+        index = lowered_body.find(lowered_token, start)
+        if index < 0:
+            break
+        found.append(index)
+        start = index + 1
+    return found
+
+
+def _analyze_reflection_at(
+    body: str, token: str, sent_payload: str, index: int, content_type: str = ""
+) -> ReflectionInfo:
+    """Classify one marker occurrence at ``index`` (see analyze_reflection)."""
+    info = ReflectionInfo()
     after = body[index + len(token):]
     # Classify the marker's *own* position.  Using the start of the reflected
     # payload would misclassify breakout payloads: ``--><script>TOKEN`` begins

@@ -61,7 +61,7 @@ dev = [
 ]
 
 [project.scripts]
-xoxss = "xoxss.scanner:main"
+xoxss = "xoxss.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/gl1tch0x1/xoxss"

@@ -952,6 +952,10 @@ channel with every budget at its ceiling, and it retries degraded setups automat
   `--interactsh`, `--oob-poll` or `--oob-file`; 60 s callback wait.
 - **AI fallback**: enabled only when an API key is actually configured, so no key means
   no noise (`--god --no-ai` forces it off).
+- **Evasion pass**: after the fixed corpus, the strongest reflected payload is mutated
+  with the deterministic evasion engine (bounded, `--auto-evasion-limit` default 48)
+  and retried — the same bounded second-chance pass `--auto` runs. Every variant still
+  needs executable reflection (and browser execution when a browser is available).
 - **Transport**: HTTP/2 via `curl_cffi` when installed, falling back to aiohttp.
 - **External tools**: dalfox/nuclei/subfinder/gau/katana/arjun/x8/kxss/wfuzz when installed.
 
