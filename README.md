@@ -1396,159 +1396,30 @@ flowchart TD
 ```
 
 ```text
-xoxss.py                  compatibility entry point for `python xoxss.py`
-xoxss/
-  scanner.py              scan coordinator and target orchestrator (facade over scan/ mixins)
-  app.py                  CLI application layer (profiles, mode dispatch, entry point, findings inspector)
-  cli_parser.py           CLI parser construction
-  compat.py               optional-backend capability detection (orjson/lxml/selectolax/pydantic/httpx) with stdlib fallbacks
-  models.py               spec enums (AttackClass/EvidenceGrade/InjectionLocation) and FilterProfile
-  transport.py            HttpEngine adapter with verified capability flags
-  injector.py             structured injection: FUZZ markers, JSON paths, GraphQL bodies, SOAP envelopes, multipart
-  plugins.py              --plugin hooks (extra_payloads/auth_headers/refresh_auth/analyze_finding)
-  py.typed                PEP 561 marker for inline type information
-  ingestion/
-    har.py                HAR + raw-request parsing (size-capped, streaming)
-    spec_import.py        OpenAPI/Swagger + Postman collection import
-    wsdl.py               WSDL 1.1 SOAP operation enumeration (document/literal + RPC)
-  interfaces/
-    handlers.py           shared scan_url/inspect_filter_profile/get_findings (CLI, MCP, REST)
-    mcp_server.py         MCP server over stdio (dual mcp 1.x/2.x SDK adapter)
-    api_server.py         loopback REST API (mandatory bearer token, bounded jobs)
-    validation.py         scan-request validation (pydantic when installed, manual fallback otherwise)
-  verifier/
-    prober.py             canary parameter prober over the char matrix
-    ast_analyzer.py       raw-text placement classification + tree-sitter JS sink analysis (regex fallback)
-  core/
-    config.py             typed ScanConfig schema and presets
-    finding.py            Finding model, confidence grading, dedupe identity, ScanStats
-    finding_db.py         SQLite candidate DB: validation lifecycle + PoC records + history
-    budget.py             per-wire request ledger, browser leases, wall-clock deadline
-    evidence.py           evidence excerpts/curl, OOB context parsing, secret redaction
-    evidence_store.py     per-finding evidence bundles with SHA-256 manifest
-    diagnostics.py        per-run detector-failure ledger
-    markers.py            deterministic marker registry
-    state_machine.py      scan state machine underpinning resume
-    compliance.py         CWE/CVSS v3.1 scoring and OWASP/PCI DSS/HIPAA mappings
-    scope.py              Scope, URL normalization, out-of-scope/dead-zone filters
-    cdp_hooks.py          CDP runtime taint tracking and prototype sink hooking
-    execution_oracle.py   headless browser verification harness and PoC verification
-    cache.py              in-process TTL cache + optional Redis shared cache
-    protocols.py          structural protocols (HttpLike, BrowserLike, BrowserPoolLike)
-    fingerprint.py        deterministic target fingerprinting
-    http.py               shared asynchronous HTTP transport (aiohttp + optional curl_cffi HTTP/2)
-    browser.py            Selenium and Playwright backends, BrowserPool lifecycle
-    state.py              crash-safe checkpoint/resume state and URL lifecycle
-  scan/
-    injection.py          InjectionPoint model, URL discovery, form/param extraction, WAF detection
-    payloads.py           payload generation, context templates, and parameter binding
-    parameters.py         harvest + batched reflection probe and controls
-    reflection.py         reflection context and browser prequalification gate
-    differential.py       baselines, candidate prioritizer, CandidateScheduler (planner)
-    test_plan.py          context-aware minimal test selection per point
-    probe.py              per-point corpus/mutation/polyglot/header probe execution
-    browser_verify.py     execution-oracle/browser confirmation path
-    poc.py                PoC generation gating + fresh-marker validation + revalidation
-    reporting.py          report writing, PoC construction, strict report views
-    stored.py             stored-XSS submission/render tracing (incl. print/export views)
-    discovery.py          injection-point discovery from pages/APIs
-    header_probes.py      header/cookie/CRLF reflection probes
-    dom_inventory.py      static JS surface inventory (sources, sinks, sanitizers, gadgets)
-    dom_surface.py        dynamic DOM stages (postMessage, clipboard, clobbering, CSP gadgets, uploads, PP trigger)
-    safety.py             provable payload sanitization (no external fetch targets)
-    vectors.py            path/header payload rendering helpers
-    fuzzer.py             path fuzzing (SecLists-aware wordlists), parameter mining
-    fuzz_phase.py         post-crawl path/parameter fuzz phase
-    recon_ops.py          subdomain/passive/OpenAPI/fuzz/external recon orchestration
-    mass.py               mass-mode sweep engine + target gathering
-  detection/
-    tamper.py             tamper transforms (doubleencode, hexencode, htmlentities, etc.)
-    context.py            context classification helpers
-    dom.py                DOM source/sink analysis
-    waf.py                WAF signatures and blocking heuristics
-    encoders.py           composable encoder registry
-    payload.py            blind payload construction
-    matrix.py             surviving character probe matrix
-  analysis/
-    dfg_slicer.py         AST/CFG/DFG backward slicer and def-use chain tracking
-    framework_sinks.py    vendor framework runtime sink suppression (Vue 3, Alpine, React, jQuery)
-    context_mutator.py    context-aware DOM breakout mutation
-    llm_triage.py         multi-provider LLM triage (OpenAI, Gemini, Anthropic, Ollama)
-    ast_taint.py          JavaScript source-to-sink flow analysis (regex fallback)
-    cst_taint.py          scope-aware tree-sitter CST taint backend
-    proto_pollution.py    static hints, probes, gadgets, exploit URLs
-    mutation_probe.py     bounded response transformation observations
-    payload_grammar.py    constraint-driven payload variants
-    graphql.py            GraphQL introspection, endpoint discovery, and injection analysis
-    csp.py                Content Security Policy evaluation and bypass analysis
-    jsonp.py cors.py mxss.py dom_clobbering.py trusted_types.py websocket.py file_upload.py postmessage.py
-    template_injection.py hpp.py cookie_xss.py web_components.py wasm_xss.py clipboard_xss.py
-    ai.py                 AI payload fallback (injected transport, cache, sanitized output)
-    per_char.py           per-character reflection probing
-    rate_limit.py         adaptive smart rate limiter
-    websocket.py          WebSocket handler analysis + active frame probes
-  engine/
-    crawler.py            BFS spider, sitemap walker and endpoint recorder
-  crawler/
-    spa.py                Single Page Application client route discovery
-  recon/
-    subdomains.py         certificate/passive DNS sources
-    passive.py            Wayback, Common Crawl, urlscan, OTX
-    jsintel.py            bundle endpoints, secrets, source maps, taint
-    openapi.py            Swagger/OpenAPI expansion
-    access.py             401/403 request-shape bypass engine and verification
-  oob/
-    base.py               OOB manager, marker correlation, generic parsing, registration expiry
-    interactsh.py         native RSA/AES interactsh client
-    poller.py             HTTP and file pollers
-    dns_blind.py          DNS exfiltration/rebinding blind-XSS analysis
-    smtp_blind.py         SMTP/email header-injection blind-XSS analysis
-    websocket_oob.py      WebSocket sink analysis and OOB payload generation
-  auto/
-    engine.py plan.py probes.py chains.py   autonomous mode: probes + primitive chaining
-  tools/
-    external.py           optional recon, parameter discovery and XSS tool adapters (bounded subprocesses)
-  god_mode.py             --god/--yolo supreme preset expansion
-  replay.py               single-finding replay (one request + one browser check)
-  doctor.py               environment/capability diagnostics
-  reports/
-    common.py             shared report helpers (findings/leads/unverified iterators)
-    html.py               standalone HTML report
-    json.py               JSON report payload and writer
-    markdown.py           Markdown report
-    sarif.py              SARIF v2.1.0 export with CWE/CVSS/OWASP metadata
-    compliance.py         OWASP Top 10 / PCI DSS / HIPAA control mapping
-    collaboration.py      deduplicated triage bundle for team workflows
-    summary.py            console summary (confirmed counts, unverified/leads sections)
-  data/
-    lazyxss.txt           bundled LazyXss payload pack
-    path_wordlist.txt     bundled curated path-discovery wordlist (SecLists-style)
-    LAZYXSS_NOTICE.md     payload provenance and licensing notice
-  utils/
-    console.py            Console output, log formatting, colors, audit hash-chain events
-    helpers.py url.py urlpolicy.py ui.py
-tests/
-  conftest.py             repo-root path setup for the unit suite
-  test_*.py               unit suites (helpers, encoders, context, reflection, findings,
-                          WAF, payload catalog, planner, budgets, DOM stages, fuzzer)
-  test_cli.py             CLI parsing surface
-  test_app.py             CLI application layer (profiles, limits, validation, dispatch)
-  test_http_engine.py     HTTP transport integration tests against a loopback server
-  test_report_writers.py  JSON/Markdown/SARIF/HTML writers and escaping
-  test_leads.py           unverified-evidence routing, strict reporting, inspector
-  test_finding_db.py      candidate DB lifecycle, transitions, PoC records, persistence
-  test_poc.py             PoC gating, fresh-marker validation, revalidation
-  test_target_report.py   per-target report directory layout end-to-end
-  test_phase4_interfaces.py MCP/REST interface + plugin integration (loopback)
-  test_phase6_e2e.py      end-to-end loopback cases (GraphQL/SOAP/ingestion delivery)
-  test_phase7_modernization_gaps.py compat backends, WSDL enumeration, REST validation/job bounds
-benchmarks/
-  cases.json              machine-readable benchmark corpus
-  ground_truth.json       expected outcomes per case (validated by the runner)
-  fixture_server.py       local loopback HTTP/HTTPS test server
-  test_dom_guards.py      DOM false positive guards and framework sink regression tests
-  test_hybrid_pipeline.py 5-layer hybrid pipeline verification suite
-  run_benchmark.py        benchmark runner supporting quick (HTTP) and full browser modes
+xoxss.py                    compatibility entry point (`python xoxss.py`)
+xoxss/ (161 modules)
+  scanner.py app.py cli_parser.py     coordinator facade / CLI layer / parser
+  core/ (20)            engine foundations: config, finding+DB, budget, http,
+                        browser, state, scope, evidence, CDP/oracle, cache
+  scan/ (24)            attack pipeline: planner, probe, payloads, reflection,
+                        PoC, reporting, stored/DOM stages, fuzz, mass mode
+  detection/ (11)       context, tamper, encoders, WAF, DOM, char matrix
+  analysis/ (36)        taint (DFG/AST/CST), framework sinks, CSP/CORS/mXSS,
+                        GraphQL/WebSocket/proto-pollution, AI triage
+  recon/ engine/ crawler/   passive recon, JS intel, OpenAPI, BFS crawler, SPA
+  ingestion/ (5)        HAR, raw request, OpenAPI/Postman, WSDL -> seed targets
+  verifier/ (3)         canary prober, placement + JS sink analysis
+  interfaces/ (5)       MCP server, REST API, validation, shared handlers
+  oob/ (7)              interactsh, pollers, DNS/SMTP/WebSocket blind transports
+  reports/ (9)          JSON, HTML, Markdown, SARIF, compliance, collab, summary
+  compat.py models.py transport.py injector.py plugins.py
+                        fast backends, spec enums, HttpEngine adapter,
+                        structured injection, --plugin hooks
+  auto/ tools/ utils/ god_mode.py replay.py doctor.py
+                        autonomous mode, external-tool adapters, console/helpers
+  data/                 LazyXss payload pack, path wordlist
+tests/ (74 files, 917 tests)   unit + loopback integration suites
+benchmarks/             41-case corpus + ground truth + loopback fixture + runner
 ```
 
 Design notes:
@@ -1694,7 +1565,25 @@ benign `reflected-json` echo). Every case has a ground-truth entry in `benchmark
 validates the manifest against the corpus before running and refuses to start on a
 mismatch. Most recent full Playwright run on this tree: **41/41 passed**
 (TP=27, FP=0, FN=0, TN=14; precision/recall/specificity 1.0) with 2,532 HTTP
-requests. Run it from a clean checkout:
+requests:
+
+```mermaid
+flowchart LR
+    subgraph Corpus["41-case corpus"]
+        direction TB
+        E1["Expected finding · 27"]
+        E0["Expected clean · 14"]
+    end
+    E1 --> TP["True positives · 27"]
+    E1 --> FN["False negatives · 0"]
+    E0 --> FP["False positives · 0"]
+    E0 --> TN["True negatives · 14"]
+    TP --> M["Precision 1.00 · Recall 1.00<br/>Specificity 1.00 · FPR 0.00"]
+    TN --> M
+    M --> T["2,532 requests · 275 payloads · 33 browser checks"]
+```
+
+Run it from a clean checkout:
 
 ```bash
 python benchmarks/run_benchmark.py                       # Playwright + HTTP cases
@@ -1764,7 +1653,7 @@ python -m xoxss --list-findings             # inspect the candidate DB (lifecycl
 ```
 
 Verification status of this tree (most recent local runs; CI re-checks on every push):
-full suite **901 tests passing** against loopback fixtures only, coverage **71%**
+full suite **917 tests passing** against loopback fixtures only, coverage **71%**
 against the `fail_under = 66` gate in `pyproject.toml`, ruff and pyright clean, and
 the coverage benchmark at **41/41** (see [Coverage benchmark](#coverage-benchmark)).
 
