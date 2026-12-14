@@ -28,7 +28,7 @@ except Exception:  # pragma: no cover
     _ui = None
 
 from xoxss import __version__
-from xoxss.utils.helpers import fmt_duration, now_iso, strip_ansi, truncate
+from xoxss.utils.helpers import fmt_duration, fmt_elapsed_compact, now_iso, strip_ansi, truncate
 
 APP_NAME = "XOX$$"
 # Single source of truth: the package version in ``xoxss/__init__.py`` (mirrored
@@ -132,6 +132,14 @@ class Console:
         self._status_enabled = (not quiet) and sys.stdout.isatty()
         self.counts: Counter = Counter()
         self._phase_no = 0
+        # Identical-line suppression (moderate-cleanup UX): the first
+        # occurrence of an ok/info/warn message prints; repeats are counted
+        # and flushed as one dim "(repeated xN more)" note at phase changes.
+        self._seen_messages: set = set()
+        self._repeat_counts: Dict[Tuple[str, str], int] = {}
+        self._repeat_order: List[Tuple[str, str]] = []
+        # note_once() aggregates: key -> [first_message, total_count]
+        self._notes: Dict[str, List[Any]] = {}
         self._log_path: Optional[Path] = None
         self._events_path: Optional[Path] = Path(events_file) if events_file else None
         self._events_error_reported = False
@@ -242,7 +250,7 @@ class Console:
 
     @staticmethod
     def _prefix(level: str) -> str:
-        labels = {"info": "[*]", "ok": "[+]", "warn": "[!]", "error": "[-]", "debug": "[>]", "raw": ""}
+        labels = {"info": "[*]", "ok": "[+]", "warn": "[!]", "error": "[-]", "debug": "[>]", "dim": "[·]", "raw": ""}
         # Bold symbols: the previous plain/dim rendering washed out on dark
         # and transparent terminal themes.
         colors = {
@@ -251,6 +259,7 @@ class Console:
             "warn": f"{bcolors.WARNING}{bcolors.BOLD}",
             "error": f"{bcolors.FAIL}{bcolors.BOLD}",
             "debug": f"{bcolors.GREY}{bcolors.BOLD}",
+            "dim": f"{bcolors.GREY}{bcolors.BOLD}",
             "raw": "",
         }
         label = labels.get(level, "")
@@ -268,6 +277,7 @@ class Console:
         """Numbered minimal phase header: ``01  TITLE .........``."""
         if self.quiet:
             return
+        self.flush_repeats()
         self._phase_no += 1
         width = max(24, self._width() - 1)
         title = text.upper().strip()
@@ -305,6 +315,14 @@ class Console:
         # always show.
         if level == "info" and not important and not self.verbose:
             return
+        if level in ("ok", "info", "warn"):
+            key = (level, message)
+            with self._lock:
+                if key in self._seen_messages:
+                    self._repeat_counts[key] = self._repeat_counts.get(key, 0) + 1
+                    return
+                self._seen_messages.add(key)
+                self._repeat_order.append(key)
         width = self._width()
         prefix = self._prefix(level)
         if level == "raw":
@@ -365,6 +383,47 @@ class Console:
     def raw(self, message: str = "") -> None:
         self._emit("raw", message, important=True)
 
+    def dim(self, message: str) -> None:
+        """Quiet always-visible line for non-actionable summaries/notes."""
+        if self.quiet:
+            return
+        self._emit("dim", message, important=True)
+
+    def note_once(self, key: str, message: str, level: str = "warn") -> None:
+        """Emit ``message`` for ``key`` once; count later calls for a flush note.
+
+        For per-host/per-item findings that would otherwise spam one warning
+        per entry (e.g. CSP bypass possible on every subdomain): the first
+        call prints at ``level``, repeats are aggregated and reported by
+        :meth:`flush_repeats` as ``(+N more)``.
+        """
+        with self._lock:
+            entry = self._notes.get(key)
+            if entry is not None:
+                entry[1] += 1
+                return
+            self._notes[key] = [message, 1]
+        self._emit(level, message, important=True)
+
+    def flush_repeats(self) -> None:
+        """Print one dim summary per suppressed-repeat group, then reset counts."""
+        if self.quiet:
+            return
+        with self._lock:
+            repeats = [
+                (key, self._repeat_counts.pop(key, 0)) for key in self._repeat_order
+            ]
+            notes: List[Tuple[str, int]] = []
+            for entry in self._notes.values():
+                if entry[1] > 1:
+                    notes.append((str(entry[0]), int(entry[1]) - 1))
+                    entry[1] = 1
+        for (_level, message), extra in repeats:
+            if extra:
+                self.dim(f"{truncate(strip_ansi(message), 100)} (repeated ×{extra} more)")
+        for message, extra in notes:
+            self.dim(f"{truncate(strip_ansi(message), 100)} (+{extra} more)")
+
     def finding(self, finding: Finding) -> None:
         """Display an actionable finding report in console.
 
@@ -373,6 +432,7 @@ class Console:
         mode expands to the full block.  Unconfirmed medium/high evidence
         gets a one-line notice so live output stays trustworthy.
         """
+        self.flush_repeats()
         confidence = finding.confidence or "low"
         confidence_style = {
             "confirmed": f"{bcolors.FAIL}{bcolors.BOLD}",
@@ -582,6 +642,7 @@ __all__ = [
     "bcolors",
     "briefing_rows",
     "fmt_duration",
+    "fmt_elapsed_compact",
     "js_marker",
     "mark_ai_payload",
     "now_iso",

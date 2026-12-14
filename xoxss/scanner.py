@@ -306,6 +306,7 @@ from xoxss.utils.console import (
     VERSION,
     Console,
     bcolors,
+    fmt_elapsed_compact,
     truncate,
     unique_token,
 )
@@ -1850,8 +1851,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             for finding in self.findings
             if str(finding.confidence or "").lower() == "confirmed"
         )
-        elapsed_s = int(s.elapsed)
-        elapsed = f"{elapsed_s // 60:02d}:{elapsed_s % 60:02d}"
+        elapsed = fmt_elapsed_compact(s.elapsed)
         confirmed_part = (
             f"{bcolors.FAIL}{bcolors.BOLD}{confirmed} confirmed{bcolors.ENDC}"
             if confirmed
@@ -1863,7 +1863,7 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
         )
         if _ui is not None and _ui.enabled() and s.urls_total:
             fraction = min(1.0, s.urls_done / max(1, s.urls_total))
-            text += f" {_ui.bar(fraction, width=12)}"
+            text += f" {_ui.bar(fraction, width=18)}"
         return text
 
     # -- discovery --------------------------------------------------------------------
@@ -4349,9 +4349,14 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
                     'bypasses': [b.technique for b in analysis.bypasses],
                 })
                 if analysis.bypass_possible:
-                    self.console.warn(
+                    # One live warning per mode; further hosts aggregate into
+                    # a single "(+N more)" note at the next phase boundary.
+                    # Every host remains in csp_issues/reports regardless.
+                    self.console.note_once(
+                        f"csp-bypass:{mode}",
                         f"CSP bypass possible ({mode}): {url} "
-                        f"[{', '.join(b.technique for b in analysis.bypasses)}]"
+                        f"[{', '.join(b.technique for b in analysis.bypasses)}]",
+                        level="warn",
                     )
                 elif mode == "report-only":
                     self.console.info(

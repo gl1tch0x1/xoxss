@@ -34,6 +34,16 @@ def fmt_duration(seconds: float) -> str:
     return f"{minutes}m {sec}s"
 
 
+def fmt_elapsed_compact(seconds: float) -> str:
+    """Compact elapsed for live status lines: ``45s`` / ``1m15s`` / ``46h17m``."""
+    total = int(max(0.0, float(seconds)))
+    if total >= 3600:
+        return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+    if total >= 60:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total}s"
+
+
 def now_iso() -> str:
     """Get current time in ISO-8601 format (UTC, second precision)."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")

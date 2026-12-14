@@ -233,7 +233,7 @@ class ReconMixin:
                 f"Subdomain enumeration complete: {len(self.subdomains)} subdomain(s) discovered"
             )
             for error in report.errors[:5]:
-                self.console.warn(f"Subdomain source failed: {error}", important=False)
+                self.console.dim(f"Subdomain source failed: {error}")
             if not self.subdomains and report.errors:
                 self.console.warn(
                     f"Subdomain enumeration incomplete: all {len(report.errors)} source(s) failed",
@@ -269,7 +269,7 @@ class ReconMixin:
                 f"{len(report.parameters)} parameter(s) discovered"
             )
             for error in report.errors[:5]:
-                self.console.warn(f"Passive URL source failed: {error}", important=False)
+                self.console.dim(f"Passive URL source failed: {error}")
             if not self.passive_urls and report.errors:
                 self.console.warn(
                     f"Passive URL collection incomplete: all {len(report.errors)} source(s) failed",
