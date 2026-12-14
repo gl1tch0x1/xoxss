@@ -152,7 +152,16 @@ class OOBManager:
             return False
         self._started = bool(ok)
         if not self._started:
-            self.console.warn(f"OOB transport {self.source.name} is unavailable")
+            # The single actionable line for a dead transport: name, the
+            # transport's own failure reason when it recorded one, and the
+            # consequence.  (Previously client, manager and scanner each
+            # warned separately — three lines for one failure.)
+            reason = str(getattr(self.source, "last_error", "") or "").strip()
+            detail = f": {reason}" if reason else ""
+            self.console.warn(
+                f"OOB transport {self.source.name} unavailable{detail}; "
+                "blind callbacks will not be confirmed"
+            )
         return self._started
 
     async def close(self) -> None:

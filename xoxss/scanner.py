@@ -1571,8 +1571,10 @@ class XSSScanner(CrawlerMixin, SummaryMixin, BriefingMixin, ReconMixin, DomSurfa
             self.state.extra["oob_transport"] = source.name
             self.console.debug(f"Out-of-band transport: {source.name}")
         else:
-            self.console.warn(
-                f"Out-of-band transport {source.name} is unavailable; callbacks will not be confirmed"
+            # OOBManager.start already emitted the single actionable warning
+            # (with the transport's failure reason); don't repeat it here.
+            self.console.debug(
+                f"Out-of-band transport {source.name} unavailable - continuing without OOB confirmation"
             )
 
     async def _oob_loop(self) -> None:

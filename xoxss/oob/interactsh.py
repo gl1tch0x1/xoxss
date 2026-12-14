@@ -133,6 +133,18 @@ class InteractshConfig:
     nonce_length: int = 20
 
 
+def _format_error_detail(exc: BaseException) -> str:
+    """One-line failure detail that is never empty.
+
+    Several aiohttp/asyncio transport errors stringify to ``""``; formatting
+    them as ``f"{server}: {exc}"`` produced the reported dangling
+    ``https://oast.pro: `` line with no reason at all.
+    """
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
+
+
 class InteractshClient(OOBSource):
     """A native interactsh transport."""
 
@@ -162,6 +174,11 @@ class InteractshClient(OOBSource):
         self._registered = False
         self._last_error = ""
 
+    @property
+    def last_error(self) -> str:
+        """Most recent registration failure detail (surfaced once by OOBManager)."""
+        return self._last_error
+
     # -- lifecycle ---------------------------------------------------------------
     @staticmethod
     def _normalise_servers(value: str) -> List[str]:
@@ -184,8 +201,8 @@ class InteractshClient(OOBSource):
         try:
             self.private_key, self.public_key_b64 = generate_keypair()
         except Exception as exc:
-            self._last_error = str(exc)
-            self.console.warn(self._last_error)
+            self._last_error = _format_error_detail(exc)
+            self.console.debug(f"interactsh key generation failed: {self._last_error}")
             return False
 
         connector = aiohttp.TCPConnector(ssl=not self.config.insecure)
@@ -200,39 +217,57 @@ class InteractshClient(OOBSource):
             }
         ).encode("utf-8")
 
-        errors: List[str] = []
         servers = self._normalise_servers(self.config.server)
-        random.shuffle(servers)
-        for server in servers:
-            try:
-                async with self.session.post(
-                    server + "/register",
-                    data=payload,
-                    headers=self._headers(),
-                    proxy=self.proxy,
-                ) as response:
-                    body = await response.text()
-                    if response.status != 200:
-                        errors.append(f"{server}: HTTP {response.status} {body[:180]}")
-                        continue
-                    try:
-                        message = json.loads(body).get("message", "")
-                    except Exception:
-                        message = ""
-                    if message != "registration successful":
-                        errors.append(f"{server}: unexpected response {body[:180]}")
-                        continue
-                    self.server_url = server
-                    self.host = urlsplit(server).hostname or self.config.server
-                    self._registered = True
-                    self.console.debug(f"interactsh registered with {server} as {self.correlation}")
-                    return True
-            except Exception as exc:
-                errors.append(f"{server}: {exc}")
+        last_errors: List[str] = []
+        # Two rounds: a transient DNS/TLS/5xx failure against the public
+        # oast.pro fleet should not silently disable blind confirmation
+        # for the whole scan on the first hiccup.
+        for attempt in range(2):
+            random.shuffle(servers)
+            errors: List[str] = []
+            for server in servers:
+                try:
+                    async with self.session.post(
+                        server + "/register",
+                        data=payload,
+                        headers=self._headers(),
+                        proxy=self.proxy,
+                    ) as response:
+                        body = await response.text()
+                        if response.status != 200:
+                            body_part = body[:180].strip()
+                            errors.append(
+                                f"{server}: HTTP {response.status}"
+                                + (f" {body_part}" if body_part else "")
+                            )
+                            continue
+                        try:
+                            message = json.loads(body).get("message", "")
+                        except Exception:
+                            message = ""
+                        if message != "registration successful":
+                            body_part = body[:180].strip()
+                            errors.append(
+                                f"{server}: unexpected response"
+                                + (f" {body_part}" if body_part else "")
+                            )
+                            continue
+                        self.server_url = server
+                        self.host = urlsplit(server).hostname or self.config.server
+                        self._registered = True
+                        self.console.debug(f"interactsh registered with {server} as {self.correlation}")
+                        return True
+                except Exception as exc:
+                    errors.append(f"{server}: {_format_error_detail(exc)}")
+            last_errors = errors
+            if attempt == 0:
+                await asyncio.sleep(1.5)
 
         await self.close()
-        self._last_error = "; ".join(errors)[:500] or "registration failed"
-        self.console.warn(f"interactsh registration failed: {self._last_error}")
+        self._last_error = "; ".join(last_errors)[:500] or "registration failed"
+        # No direct warning here: OOBManager.start emits the single
+        # actionable line (including this reason) for every transport.
+        self.console.debug(f"interactsh registration failed: {self._last_error}")
         return False
 
     def _headers(self) -> Dict[str, str]:

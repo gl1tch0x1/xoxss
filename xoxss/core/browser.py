@@ -321,7 +321,7 @@ class BrowserEngine:
                 self._cdp_hook = True
             except Exception:
                 self._cdp_hook = False
-        self.console.ok(f"{self.kind} browser ready ({'headless' if self.headless else 'headed'})", important=False)
+        self.console.debug(f"{self.kind} browser ready ({'headless' if self.headless else 'headed'})")
         return True
 
     def _on_scope_request(self, request: Any) -> None:
@@ -775,9 +775,8 @@ class PlaywrightEngine:
             await self.stop()
             return False
 
-        self.console.ok(
-            f"playwright browser ready ({'headless' if self.headless else 'headed'})",
-            important=False,
+        self.console.debug(
+            f"playwright browser ready ({'headless' if self.headless else 'headed'})"
         )
         return True
 
@@ -1084,8 +1083,16 @@ class BrowserPool:
                 break
         if not self.engines:
             self.console.warn("No browser available - falling back to HTTP-only verification")
-        elif len(self.engines) > 1:
-            self.console.info(f"Browser pool: {len(self.engines)} workers")
+        else:
+            # Single pool-level ready line.  Individual engines log at debug
+            # (including replacements started later by borrow()), so the
+            # console shows exactly one ready line per pool start regardless
+            # of worker count — previously one ok line per engine.
+            first = self.engines[0]
+            kind = str(getattr(first, "kind", "") or "browser")
+            mode = "headless" if getattr(first, "headless", False) else "headed"
+            suffix = f" x{len(self.engines)}" if len(self.engines) > 1 else ""
+            self.console.ok(f"{kind} browser ready ({mode}){suffix}", important=False)
         return len(self.engines)
 
     # Overall ceiling for one queue acquisition.  Legitimate waits behind a
